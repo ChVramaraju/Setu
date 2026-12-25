@@ -36,3 +36,17 @@ This directory is the project documentation source of truth. Read the documents 
 - **Deferred:** intentionally postponed with a reason.
 
 A document describing a feature is not proof that the feature exists. Keep implementation status truthful.
+
+## Additional governance and quality references
+- [Branch workflow](BRANCH_WORKFLOW.md)
+- [Project governance](PROJECT_GOVERNANCE.md)
+- [AI evaluation plan](AI_EVALUATION_PLAN.md)
+- [Release checklist](RELEASE_CHECKLIST.md)
+
+## Directory guides
+- [Applications](../apps/README.md)
+- [Automation](../automation/README.md)
+- [Document intelligence](../document-intelligence/README.md)
+- [Infrastructure](../infrastructure/README.md)
+- [Shared packages](../packages/README.md)
+- [Cross-application tests](../tests/README.md)
