@@ -457,3 +457,22 @@ Setu's repository has been created. The project is currently in its foundation a
 ---
 
 *Setu is being developed for the Sarvam Year-End Hackathon 2026. Features and integrations described as planned are product intentions, not claims of completed implementation.*
+
+## Engineering documentation
+
+The complete product and engineering documentation index is maintained in [docs/README.md](docs/README.md). Start with:
+
+- [Product vision](docs/PRODUCT_VISION.md)
+- [Complete feature specification](docs/FEATURE_SPECIFICATION.md)
+- [User journeys](docs/USER_JOURNEYS.md)
+- [Master technology stack](docs/MASTER_TECH_STACK.md)
+- [System architecture](docs/SYSTEM_ARCHITECTURE.md)
+- [API contracts](docs/API_CONTRACTS.md)
+- [Database design](docs/DATABASE_DESIGN.md)
+- [Voice architecture](docs/VOICE_ARCHITECTURE.md)
+- [AI and Sarvam integration](docs/AI_AND_SARVAM_INTEGRATION.md)
+- [Security and privacy](docs/SECURITY_AND_PRIVACY.md)
+- [Development roadmap](docs/DEVELOPMENT_ROADMAP.md)
+- [Branch workflow](docs/BRANCH_WORKFLOW.md)
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and [SECURITY.md](SECURITY.md) for repository-wide rules.
