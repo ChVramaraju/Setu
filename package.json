@@ -1,0 +1,19 @@
+{
+  "name": "setu",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.26.0",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "dev:web": "pnpm --filter @setu/web dev",
+    "build:web": "pnpm --filter @setu/web build",
+    "lint:web": "pnpm --filter @setu/web lint",
+    "typecheck:web": "pnpm --filter @setu/web typecheck",
+    "test:web": "pnpm --filter @setu/web test",
+    "check": "pnpm typecheck:web && pnpm lint:web && pnpm test:web"
+  },
+  "devDependencies": {
+    "prettier": "^3.7.4",
+    "typescript": "~5.9.3"
+  }
+}
