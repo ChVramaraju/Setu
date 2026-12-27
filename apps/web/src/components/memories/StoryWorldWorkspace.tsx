@@ -1,0 +1,501 @@
+"use client";
+
+import { useRef, useState } from "react";
+import Image from "next/image";
+import Link from "next/link";
+import {
+  ArrowLeft,
+  BookOpen,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Mic,
+  Play,
+  Square,
+  Subtitles,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import type { SupportedLocale } from "@setu/shared-types";
+import { getLocaleOption, SETU_LOCALES } from "@/lib/portal/languages";
+import type { StoryProject } from "@/lib/portal/types";
+import { usePortalContext } from "@/components/portal/PortalContext";
+import { usePortalStore } from "@/stores/portal-store";
+
+export function StoryWorldWorkspace() {
+  const { basePath } = usePortalContext();
+  const stories = usePortalStore((s) => s.stories);
+  const settings = usePortalStore((s) => s.settings);
+  const addStoryProject = usePortalStore((s) => s.addStoryProject);
+  const approveStoryboard = usePortalStore((s) => s.approveStoryboard);
+  const deleteStoryProject = usePortalStore((s) => s.deleteStoryProject);
+
+  const [title, setTitle] = useState("");
+  const [narratorName, setNarratorName] = useState("");
+  const [language, setLanguage] = useState<SupportedLocale>("te-IN");
+  const [originalTranscript, setOriginalTranscript] = useState("");
+  const [englishTranslation, setEnglishTranslation] = useState("");
+  const [consentRecorded, setConsentRecorded] = useState(false);
+  const [visibility, setVisibility] = useState<"family" | "private">("family");
+  const [audioDataUrl, setAudioDataUrl] = useState<string | undefined>();
+  const [isRecording, setIsRecording] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [activeStory, setActiveStory] = useState<StoryProject | null>(null);
+  const [sceneIndex, setSceneIndex] = useState(0);
+  const [showSubtitles, setShowSubtitles] = useState(true);
+  const [captionLang, setCaptionLang] = useState<"translated" | "original">("translated");
+
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+
+  const toggleRecording = async () => {
+    setError(null);
+    if (!consentRecorded) {
+      setError("Please confirm narrator recording consent before turning on the microphone.");
+      return;
+    }
+    if (isRecording && recorderRef.current) {
+      recorderRef.current.stop();
+      setIsRecording(false);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError("Browser audio recording is unavailable here. You can still type the story transcript.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream);
+      chunksRef.current = [];
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      rec.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunksRef.current, { type: "audio/webm" });
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (typeof reader.result === "string") setAudioDataUrl(reader.result);
+        };
+        reader.readAsDataURL(blob);
+      };
+      recorderRef.current = rec;
+      rec.start();
+      setIsRecording(true);
+    } catch {
+      setError("Microphone permission declined.");
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!consentRecorded) {
+      setError("Explicit narrator consent is required before saving a StoryWorld project.");
+      return;
+    }
+    if (!title.trim() || !originalTranscript.trim()) return;
+    addStoryProject({
+      title,
+      narratorName: narratorName.trim() || settings.displayName || "Family Elder",
+      originalLanguage: language,
+      originalAudioUrl: audioDataUrl,
+      originalTranscript,
+      englishTranslation: englishTranslation.trim() || originalTranscript.trim(),
+      consentRecorded: true,
+      visibility,
+    });
+    setTitle("");
+    setNarratorName("");
+    setOriginalTranscript("");
+    setEnglishTranslation("");
+    setAudioDataUrl(undefined);
+    setError(null);
+  };
+
+  const currentScene = activeStory?.scenes[sceneIndex] ?? null;
+
+  return (
+    <div className="space-y-6">
+      <Link href={`${basePath}/memories`} className="inline-flex items-center gap-1.5 text-xs text-[#F4D69A] hover:underline">
+        <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+        Back to Memories
+      </Link>
+
+      <div className="portal-on-dark-scrim relative overflow-hidden rounded-3xl border border-[#D6A45F]/24 bg-[#081522] p-6 sm:p-7">
+        <Image
+          src="/images/features/storyworld.jpg"
+          alt=""
+          fill
+          sizes="(max-width: 1024px) 100vw, 960px"
+          className="object-cover object-[50%_26%] opacity-38"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#081522]/96 via-[#081522]/82 to-[#081522]/38"
+        />
+        <div className="relative z-10 max-w-2xl">
+          <p className="inline-flex items-center gap-1.5 text-[0.68rem] font-medium tracking-[0.16em] text-[#F4D69A] uppercase">
+            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            StoryWorld
+          </p>
+          <h1 className="mt-1 text-balance font-[family-name:var(--font-display)] text-[clamp(2rem,3.4vw,2.8rem)] font-medium text-[#F3E7D4]">
+            From their stories to your family&apos;s legacy
+          </h1>
+          <p className="mt-1.5 text-sm text-[#F3E7D4]/80">
+            Original voice recordings are never silently altered. Review every draft storyboard scene
+            before sharing with your family. Live AI illustration generation activates once backend
+            media APIs are configured.
+          </p>
+        </div>
+      </div>
+
+      {/* Consent-Gated Recorder & Story Creator */}
+      <form onSubmit={handleSubmit} className="portal-surface-elevated rounded-3xl p-6 space-y-4">
+        <h2 className="font-[family-name:var(--font-display)] text-2xl font-medium text-[#F3E7D4]">
+          Capture a new story
+        </h2>
+
+        <label htmlFor="story-consent" className="flex items-start gap-3 rounded-2xl border border-[#D6A45F]/28 bg-[#081522]/65 p-3.5 text-xs cursor-pointer">
+          <input
+            id="story-consent"
+            name="storyConsent"
+            type="checkbox"
+            checked={consentRecorded}
+            onChange={(e) => setConsentRecorded(e.target.checked)}
+            className="mt-0.5 h-4 w-4 accent-[#D6A45F]"
+          />
+          <span className="leading-relaxed text-[#F3E7D4]/85">
+            I confirm the narrator gave explicit permission to record and preserve this story for
+            our family space. Original voice stays preserved separately from translations or AI
+            visual drafts.
+          </span>
+        </label>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <input
+            id="story-title"
+            name="storyTitle"
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Story title"
+            aria-label="Story title"
+            className="portal-input"
+            required
+          />
+          <input
+            id="story-narrator"
+            name="storyNarrator"
+            type="text"
+            value={narratorName}
+            onChange={(e) => setNarratorName(e.target.value)}
+            placeholder="Narrator (e.g., Ammamma)"
+            aria-label="Narrator name"
+            className="portal-input"
+          />
+          <select
+            id="story-language"
+            name="storyLanguage"
+            aria-label="Story language"
+            value={language}
+            onChange={(e) => setLanguage(e.target.value as SupportedLocale)}
+            className="portal-input"
+          >
+            {SETU_LOCALES.map((loc) => (
+              <option key={loc.code} value={loc.code} className="bg-[#081522]">
+                {loc.nativeLabel}
+              </option>
+            ))}
+          </select>
+          <select
+            id="story-visibility"
+            name="storyVisibility"
+            aria-label="Story visibility"
+            value={visibility}
+            onChange={(e) => setVisibility(e.target.value as "family" | "private")}
+            className="portal-input"
+          >
+            <option value="family" className="bg-[#081522]">Visible to Family</option>
+            <option value="private" className="bg-[#081522]">Private draft</option>
+          </select>
+        </div>
+
+        <textarea
+          id="story-transcript"
+          name="storyTranscript"
+          aria-label="Original spoken words or transcript"
+          value={originalTranscript}
+          onChange={(e) => setOriginalTranscript(e.target.value)}
+          rows={3}
+          placeholder="Original spoken words / transcript (kept untouched)..."
+          className="portal-input"
+          required
+        />
+        <textarea
+          id="story-translation"
+          name="storyTranslation"
+          aria-label="Optional English translation"
+          value={englishTranslation}
+          onChange={(e) => setEnglishTranslation(e.target.value)}
+          rows={2}
+          placeholder="Optional English translation (stored separately)..."
+          className="portal-input text-xs"
+        />
+
+        {audioDataUrl && <audio controls src={audioDataUrl} className="h-9 w-full max-w-md" />}
+        {error && <p className="text-xs text-[#C87958]">{error}</p>}
+
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            onClick={() => void toggleRecording()}
+            className={`inline-flex min-h-10 items-center gap-2 rounded-full border px-4 text-xs font-medium ${
+              isRecording
+                ? "border-[#C87958] bg-[#C87958]/24 text-[#FFF6DB]"
+                : "border-[#D6A45F]/38 bg-[#081522]/75 text-[#F4D69A]"
+            }`}
+          >
+            {isRecording ? <Square className="h-3.5 w-3.5 fill-current" /> : <Mic className="h-3.5 w-3.5" />}
+            <span>{isRecording ? "Stop & keep original audio" : "Record narrator voice"}</span>
+          </button>
+          <label className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-full border border-[#D6A45F]/34 bg-[#081522]/70 px-4 text-xs font-medium text-[#F3E7D4]/85 hover:border-[#F4D69A]">
+            <Upload className="h-3.5 w-3.5 text-[#F4D69A]" aria-hidden="true" />
+            <span>Upload audio</span>
+            <input
+              type="file"
+              accept="audio/*"
+              className="sr-only"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                  if (typeof reader.result === "string") setAudioDataUrl(reader.result);
+                };
+                reader.readAsDataURL(file);
+              }}
+            />
+          </label>
+          <button type="submit" className="landing-cta-gold min-h-10 px-5 text-xs">
+            Create draft storybook
+          </button>
+        </div>
+      </form>
+
+      {/* Saved Story Projects */}
+      <section className="space-y-4">
+        <h2 className="font-[family-name:var(--font-display)] text-2xl font-medium text-[#F3E7D4]">
+          Your Storybooks
+        </h2>
+        {stories.length === 0 ? (
+          <p className="portal-surface rounded-2xl px-6 py-8 text-center text-xs text-[#F3E7D4]/60">
+            No StoryWorld projects saved yet. Capture a short memory above to test storyboard review
+            and playback.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+            {stories.map((st) => (
+              <article key={st.id} className="portal-surface group overflow-hidden rounded-3xl transition duration-300 hover:-translate-y-0.5 hover:border-[#F4D69A]/45">
+                <div className="portal-on-dark-scrim relative h-52 w-full overflow-hidden">
+                  <Image
+                    src={st.scenes[0]?.imageUrl || "/images/landing/storyworld-grandmother.jpg"}
+                    alt={st.title}
+                    fill
+                    sizes="(max-width: 768px) 100vw, 520px"
+                    className="object-cover object-top transition duration-700 ease-out group-hover:scale-[1.05]"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#081522]/92 via-[#081522]/30 to-transparent" />
+                  <span className="absolute top-3 left-3 rounded-full border border-[#F4D69A]/40 bg-[#081522]/80 px-2.5 py-0.5 text-[0.65rem] text-[#F4D69A]">
+                    {st.storyboardApproved ? "Storyboard approved" : "Needs review"}
+                  </span>
+                </div>
+                <div className="space-y-3 p-5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="font-[family-name:var(--font-display)] text-2xl font-medium text-[#F3E7D4]">
+                        {st.title}
+                      </h3>
+                      <p className="text-xs text-[#F4D69A]/82">
+                        Narrated by {st.narratorName} · {getLocaleOption(st.originalLanguage).nativeLabel}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => deleteStoryProject(st.id)}
+                      aria-label={`Delete story "${st.title}"`}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#C87958]/32 text-[#C87958] hover:bg-[#C87958]/16"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <p className="text-xs leading-relaxed text-[#F3E7D4]/78">{st.originalTranscript}</p>
+                  {st.englishTranslation !== st.originalTranscript && (
+                    <p className="border-l-2 border-[#D6A45F]/45 pl-3 text-xs italic text-[#F3E7D4]/68">
+                      {st.englishTranslation}
+                    </p>
+                  )}
+                  {st.originalAudioUrl && (
+                    <audio controls src={st.originalAudioUrl} className="h-9 w-full" />
+                  )}
+
+                  {/* 7-Step StoryWorld Processing Status Pipeline */}
+                  <details className="rounded-xl border border-[#D6A45F]/16 bg-[#081522]/45 px-3.5 py-2.5 text-xs">
+                    <summary className="cursor-pointer font-medium text-[#F4D69A]">
+                      View 7-step processing pipeline
+                    </summary>
+                    <ol className="mt-2.5 space-y-1.5 text-[0.7rem]">
+                      {(
+                        st.processingStages ?? [
+                          { key: "audio_received", label: "Audio received", status: st.originalAudioUrl ? "completed" : "pending" },
+                          { key: "speech_transcription", label: "Speech transcription (Saaras)", status: st.originalTranscript ? "completed" : "awaiting_backend" },
+                          { key: "language_translation", label: "Language translation (Mayura)", status: st.englishTranslation ? "completed" : "awaiting_backend" },
+                          { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
+                          { key: "scene_generation", label: "Scene generation", status: "completed" },
+                          { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
+                          { key: "final_published", label: "Final story published", status: "awaiting_backend" },
+                        ]
+                      ).map((step, idx) => (
+                        <li key={step.key} className="flex items-center justify-between gap-2 text-[#F3E7D4]/78">
+                          <span className="flex items-center gap-1.5">
+                            {step.status === "completed" ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-[#F4D69A]" aria-hidden="true" />
+                            ) : (
+                              <Clock className="h-3.5 w-3.5 text-[#C87958]" aria-hidden="true" />
+                            )}
+                            {idx + 1}. {step.label}
+                          </span>
+                          <span className="text-[0.64rem] uppercase text-[#F3E7D4]/52">
+                            {step.status.replace("_", " ")}
+                          </span>
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveStory(st);
+                        setSceneIndex(0);
+                      }}
+                      className="landing-cta-gold min-h-9 px-4 text-xs"
+                    >
+                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      Play storybook
+                    </button>
+                    {!st.storyboardApproved && (
+                      <button
+                        type="button"
+                        onClick={() => approveStoryboard(st.id)}
+                        className="landing-cta-outline min-h-9 px-4 text-xs"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5 text-[#F4D69A]" aria-hidden="true" />
+                        Approve storyboard
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Storybook Ken Burns Viewer Modal */}
+      {activeStory && currentScene && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Storybook viewer: ${activeStory.title}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#040a12]/88 p-4 backdrop-blur-md"
+        >
+          <div className="portal-surface-elevated relative w-full max-w-3xl overflow-hidden rounded-3xl">
+            <div className="portal-on-dark-scrim relative h-[340px] w-full overflow-hidden sm:h-[400px]">
+              <Image
+                key={currentScene.id}
+                src={currentScene.imageUrl}
+                alt={currentScene.title}
+                fill
+                sizes="800px"
+                className="setu-story-ken-burns object-cover object-top"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#081522] via-[#081522]/25 to-transparent" />
+              {currentScene.aiLabelled && (
+                <span className="absolute top-4 left-4 rounded-full border border-[#F4D69A]/40 bg-[#081522]/82 px-3 py-1 text-[0.65rem] text-[#F4D69A]">
+                  Illustrative visual placeholder · AI-labelled
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveStory(null)}
+                className="absolute top-4 right-4 rounded-full border border-[#D6A45F]/40 bg-[#081522]/82 px-3 py-1 text-xs text-[#F3E7D4]"
+              >
+                Close
+              </button>
+              {showSubtitles && (
+                <div className="absolute inset-x-6 bottom-5">
+                  <p className="text-[0.68rem] uppercase tracking-[0.14em] text-[#F4D69A]">
+                    Scene {sceneIndex + 1} of {activeStory.scenes.length} · {currentScene.title}
+                  </p>
+                  <p className="mt-1.5 font-[family-name:var(--font-display)] text-xl italic text-[#F3E7D4] sm:text-2xl">
+                    {captionLang === "original" && sceneIndex === 0
+                      ? activeStory.originalTranscript
+                      : currentScene.caption}
+                  </p>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-4">
+              <button
+                type="button"
+                disabled={sceneIndex === 0}
+                onClick={() => setSceneIndex((i) => Math.max(0, i - 1))}
+                className="landing-cta-outline min-h-9 px-3 text-xs disabled:opacity-35"
+              >
+                <ChevronLeft className="h-4 w-4" />
+                Prev
+              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setShowSubtitles((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[0.7rem] ${
+                    showSubtitles
+                      ? "border-[#F4D69A]/50 bg-[#D6A45F]/18 text-[#F4D69A]"
+                      : "border-[#D6A45F]/24 text-[#F3E7D4]/65"
+                  }`}
+                >
+                  <Subtitles className="h-3.5 w-3.5" aria-hidden="true" />
+                  Subtitles {showSubtitles ? "On" : "Off"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCaptionLang((l) => (l === "translated" ? "original" : "translated"))
+                  }
+                  className="rounded-full border border-[#D6A45F]/28 px-2.5 py-1 text-[0.7rem] text-[#F3E7D4]/80 hover:border-[#F4D69A]"
+                >
+                  {captionLang === "translated" ? "Translated" : "Original"}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={sceneIndex >= activeStory.scenes.length - 1}
+                onClick={() =>
+                  setSceneIndex((i) => Math.min(activeStory.scenes.length - 1, i + 1))
+                }
+                className="landing-cta-gold min-h-9 px-3 text-xs disabled:opacity-35"
+              >
+                Next
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

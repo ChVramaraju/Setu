@@ -1,0 +1,1151 @@
+"use client";
+
+import { create } from "zustand";
+import type { SupportedLocale } from "@setu/shared-types";
+import {
+  analyzeSuspiciousContent,
+  extractDocumentInsights,
+} from "@/lib/portal/heuristics";
+import { createRajuDemoSnapshot } from "@/lib/portal/demo-data";
+import type {
+  CareNoteEntry,
+  CommitmentItem,
+  ConversationMessage,
+  DocumentRecord,
+  EmergencyContactEntry,
+  FamilyEvent,
+  FamilyInvitation,
+  FamilyMember,
+  FamilyMessage,
+  FamilyRole,
+  FamilySpace,
+  MemoryCategory,
+  MemoryEntry,
+  PortalSnapshot,
+  PortalUserSettings,
+  RelationshipType,
+  ScamCheckRecord,
+  StoryProject,
+} from "@/lib/portal/types";
+
+const PRODUCTION_STORAGE_KEY = "setu_portal_state_v1";
+const DEMO_STORAGE_KEY = "setu_demo_state_v1";
+
+export type PortalStorageMode = "production" | "demo";
+
+function keyForMode(mode: PortalStorageMode): string {
+  return mode === "demo" ? DEMO_STORAGE_KEY : PRODUCTION_STORAGE_KEY;
+}
+
+function uid(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+export const EMPTY_SETTINGS: PortalUserSettings = {
+  displayName: "",
+  preferredLanguage: "en-IN",
+  timeZone: "Asia/Kolkata",
+  theme: "dark",
+  speakResponses: true,
+  largeTextMode: false,
+  simplifiedElderMode: false,
+  reducedMotionPref: false,
+  highContrastMode: false,
+  notificationsEnabled: true,
+  recordingConsentDefault: false,
+  approvedLocationSharing: false,
+  consents: {
+    voice_processing: true,
+    ai_assisted_features: true,
+    family_info_sharing: true,
+    notifications: true,
+    whatsapp_notifications: false,
+    voice_calling: false,
+  },
+  emergencyContacts: [],
+  voiceCloningEnabled: false,
+};
+
+export function createEmptySnapshot(): PortalSnapshot {
+  return {
+    family: null,
+    members: [],
+    invitations: [],
+    messages: [],
+    commitments: [],
+    events: [],
+    memories: [],
+    stories: [],
+    scamChecks: [],
+    documents: [],
+    careNotes: [],
+    notifications: [],
+    conversation: [],
+    settings: { ...EMPTY_SETTINGS },
+  };
+}
+
+/**
+ * Clearly labelled local preview dataset ONLY loaded when the user explicitly
+ * clicks "Try sample local family". Never shown silently as real backend data.
+ */
+function createSamplePreviewSnapshot(currentDisplayName: string): PortalSnapshot {
+  const familyId = "fam_sample_preview";
+  const createdAt = nowIso();
+  const displayName = currentDisplayName.trim() || "You";
+
+  return {
+    family: {
+      id: familyId,
+      name: "Sample Family Circle (Local Preview)",
+      symbol: "bridge",
+      createdAt,
+      isSamplePreview: true,
+    },
+    members: [
+      {
+        id: "mem_self",
+        familyId,
+        name: displayName,
+        relationship: "Son",
+        role: "admin",
+        preferredLanguage: "en-IN",
+        status: "active",
+        shareMemories: true,
+        shareBriefings: true,
+        shareSafetyAlerts: true,
+        isCurrentUser: true,
+        joinedAt: createdAt,
+      },
+      {
+        id: "mem_thatha",
+        familyId,
+        name: "Thatha (Sample)",
+        relationship: "Grandfather",
+        role: "adult",
+        preferredLanguage: "te-IN",
+        birthday: "08-14",
+        bio: "Enjoys evening walks, Carnatic music, and sharing childhood village stories.",
+        status: "active",
+        shareMemories: true,
+        shareBriefings: true,
+        shareSafetyAlerts: true,
+        joinedAt: createdAt,
+      },
+      {
+        id: "mem_ammamma",
+        familyId,
+        name: "Ammamma (Sample)",
+        relationship: "Grandmother",
+        role: "adult",
+        preferredLanguage: "te-IN",
+        birthday: "01-01",
+        bio: "Keeper of family festival recipes and Sankranti stories.",
+        status: "active",
+        shareMemories: true,
+        shareBriefings: true,
+        shareSafetyAlerts: true,
+        joinedAt: createdAt,
+      },
+      {
+        id: "mem_amma",
+        familyId,
+        name: "Amma (Sample)",
+        relationship: "Mother",
+        role: "guardian",
+        preferredLanguage: "te-IN",
+        bio: "Organizes family celebrations and weekly Sunday calls.",
+        status: "active",
+        shareMemories: true,
+        shareBriefings: true,
+        shareSafetyAlerts: true,
+        joinedAt: createdAt,
+      },
+      {
+        id: "mem_nanna",
+        familyId,
+        name: "Nanna (Sample)",
+        relationship: "Father",
+        role: "guardian",
+        preferredLanguage: "en-IN",
+        bio: "Tracks household documents and morning temple walks.",
+        status: "active",
+        shareMemories: true,
+        shareBriefings: true,
+        shareSafetyAlerts: true,
+        joinedAt: createdAt,
+      },
+    ],
+    invitations: [],
+    messages: [
+      {
+        id: "msg_sample_1",
+        familyId,
+        senderId: "mem_amma",
+        senderName: "Amma (Sample)",
+        kind: "voice",
+        originalLanguage: "te-IN",
+        content: "ఈ వారం ఇంటికి వచ్చేటప్పుడు మందులు తీసుకురండి.",
+        translatedContent:
+          "Please bring the medicines when you come home this weekend. (Sample preview note)",
+        heard: false,
+        createdAt,
+      },
+      {
+        id: "msg_sample_2",
+        familyId,
+        senderId: "mem_ammamma",
+        senderName: "Ammamma (Sample)",
+        kind: "announcement",
+        originalLanguage: "en-IN",
+        content: "Saved a short Sankranti courtyard story in StoryWorld for everyone to read.",
+        heard: true,
+        createdAt,
+      },
+    ],
+    commitments: [
+      {
+        id: "com_sample_1",
+        familyId,
+        title: "Bring monthly medicines on weekend visit",
+        requestedBy: "Amma (Sample)",
+        ownerName: displayName,
+        dueLabel: "This Saturday",
+        category: "promise",
+        visibility: "family",
+        status: "pending",
+        sourceLabel: "Sample Family Connect note",
+        createdAt,
+      },
+      {
+        id: "com_sample_2",
+        familyId,
+        title: "Review LIC policy renewal notice together",
+        requestedBy: "Nanna (Sample)",
+        ownerName: displayName,
+        dueLabel: "Next Tuesday",
+        category: "bill",
+        visibility: "family",
+        status: "pending",
+        sourceLabel: "Sample reminder",
+        createdAt,
+      },
+      {
+        id: "com_sample_3",
+        familyId,
+        title: "Help Ammamma finish recording her Sankranti story",
+        requestedBy: "Ammamma (Sample)",
+        ownerName: displayName,
+        dueLabel: "Sunday evening",
+        category: "follow-up",
+        visibility: "family",
+        status: "pending",
+        sourceLabel: "StoryWorld sample",
+        createdAt,
+      },
+    ],
+    events: [
+      {
+        id: "evt_sample_1",
+        familyId,
+        title: "Nanna's routine checkup (Sample)",
+        dateLabel: "Tomorrow · 11:00 AM",
+        isoDate: new Date(Date.now() + 86_400_000).toISOString().slice(0, 10),
+        category: "appointment",
+        visibility: "family",
+        notes: "Carry previous lab folder for the doctor.",
+        createdAt,
+      },
+      {
+        id: "evt_sample_2",
+        familyId,
+        title: "Sunday family video call (Sample)",
+        dateLabel: "Sunday · 6:00 PM",
+        isoDate: new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10),
+        category: "gathering",
+        visibility: "family",
+        notes: "Share screenshots of the new storybook draft.",
+        createdAt,
+      },
+      {
+        id: "evt_sample_3",
+        familyId,
+        title: "Ammamma's birthday (Sample)",
+        dateLabel: "Jan 01 · All day",
+        isoDate: "2027-01-01",
+        category: "birthday",
+        visibility: "family",
+        createdAt,
+      },
+    ],
+    memories: [
+      {
+        id: "mry_sample_1",
+        familyId,
+        title: "Ammamma's Sankranti Courtyard Morning",
+        category: "story",
+        creatorName: "Ammamma (Sample)",
+        originalLanguage: "te-IN",
+        originalText:
+          "సంక్రాంతి ఉదయం ఇంటి ముందు రంగురంగుల ముగ్గులు వేసి, అమ్మతో కలిసి నువ్వుల లడ్డూలు చేసేవాళ్ళం.",
+        translatedText:
+          "On Sankranti morning we drew colourful muggu patterns outside our courtyard and made sesame laddoos together before sunrise. (Sample preview)",
+        imageUrl: "/images/landing/storyworld-grandmother.jpg",
+        visibility: "family",
+        tags: ["festival", "sankranti", "tradition"],
+        createdAt,
+      },
+      {
+        id: "mry_sample_2",
+        familyId,
+        title: "Evening Tea Under the Mango Tree",
+        category: "photo",
+        creatorName: "Thatha (Sample)",
+        originalLanguage: "en-IN",
+        originalText:
+          "Three generations sitting together on the veranda while stories drifted well past dusk.",
+        imageUrl: "/images/landing/memory-tree.jpg",
+        visibility: "family",
+        tags: ["family", "veranda", "childhood"],
+        createdAt,
+      },
+    ],
+    stories: [
+      {
+        id: "sty_sample_1",
+        familyId,
+        title: "Ammamma's Story of Sankranti",
+        narratorName: "Ammamma (Sample)",
+        originalLanguage: "te-IN",
+        originalTranscript:
+          "సంక్రాంతి ఉదయం ముగ్గులు, గాలిపటాలు మరియు కుటుంబమంతా కలిసి చేసే భోజనం ఎప్పుడూ నాకు గుర్తుంటాయి.",
+        englishTranslation:
+          "I will always remember Sankranti mornings — fresh muggu patterns at the doorstep, kites rising above the terrace, and the whole family gathering for a warm lunch.",
+        summary: "A gentle family memory about Sankranti rituals, shared cooking, and togetherness.",
+        scenes: [
+          {
+            id: "sc_1",
+            title: "Dawn at the Courtyard",
+            caption: "Grandmother recalls drawing delicate muggu patterns before the sun rose.",
+            imageUrl: "/images/landing/storyworld-grandmother.jpg",
+            aiLabelled: true,
+          },
+          {
+            id: "sc_2",
+            title: "Under the Family Tree",
+            caption: "Cousins and grandparents gathering together under golden afternoon light.",
+            imageUrl: "/images/landing/storyworld-frames.jpg",
+            aiLabelled: true,
+          },
+          {
+            id: "sc_3",
+            title: "Across Every Generation",
+            caption: "Passing stories and warmth forward to the youngest member of the family.",
+            imageUrl: "/images/landing/sunset-family-cta-v2.jpg",
+            aiLabelled: true,
+          },
+        ],
+        consentRecorded: true,
+        storyboardApproved: true,
+        visibility: "family",
+        createdAt,
+      },
+    ],
+    scamChecks: [],
+    documents: [],
+    notifications: [
+      {
+        id: "ntf_sample_1",
+        title: "Local preview dataset active",
+        detail: "These sample entries stay strictly in your browser and are never synced to a server.",
+        href: "/app/you",
+        read: false,
+        createdAt,
+      },
+      {
+        id: "ntf_sample_2",
+        title: "Unheard sample voice note",
+        detail: "Amma (Sample) left a translated note waiting in Family Connect.",
+        href: "/app/family",
+        read: false,
+        createdAt,
+      },
+    ],
+    conversation: [],
+    settings: {
+      ...EMPTY_SETTINGS,
+      displayName,
+    },
+  };
+}
+
+function readPersistedSnapshot(mode: PortalStorageMode): PortalSnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(keyForMode(mode));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PortalSnapshot>;
+    return {
+      ...createEmptySnapshot(),
+      ...parsed,
+      settings: {
+        ...EMPTY_SETTINGS,
+        ...(parsed.settings ?? {}),
+        // Enforce safety invariant: voice cloning stays locked OFF
+        voiceCloningEnabled: false,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function persistSnapshot(snapshot: PortalSnapshot, mode: PortalStorageMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(keyForMode(mode), JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export interface PortalStoreState extends PortalSnapshot {
+  hydrated: boolean;
+  mode: PortalStorageMode;
+  hydrate: (initialDisplayName?: string, mode?: PortalStorageMode) => void;
+  loadSampleFamilyPreview: () => void;
+  restoreDemoData: () => void;
+  resetWorkspace: () => void;
+  exportSnapshotJson: () => string;
+
+  // Family & Members
+  createFamily: (name: string, symbol: FamilySpace["symbol"]) => void;
+  updateFamily: (patch: Partial<Pick<FamilySpace, "name" | "symbol" | "photoUrl">>) => void;
+  addMemberDirect: (input: {
+    name: string;
+    relationship: RelationshipType;
+    customRelationship?: string;
+    role: FamilyRole;
+    preferredLanguage: SupportedLocale;
+    birthday?: string;
+    bio?: string;
+  }) => void;
+  updateMember: (memberId: string, patch: Partial<FamilyMember>) => void;
+  removeMember: (memberId: string) => void;
+
+  // Invitations
+  createInvitation: (input: {
+    recipientName: string;
+    recipientEmail: string;
+    relationship: RelationshipType;
+    role: FamilyRole;
+    expiresInDays?: number;
+  }) => FamilyInvitation;
+  revokeInvitation: (invitationId: string) => void;
+  resendInvitation: (invitationId: string) => void;
+  respondToInvitation: (invitationId: string, status: "accepted" | "rejected" | "cancelled") => void;
+  acceptInvitationByToken: (token: string, accepterName: string) => { ok: boolean; reason?: string };
+
+  // Messages (Family Connect)
+  addMessage: (input: {
+    senderName: string;
+    kind: FamilyMessage["kind"];
+    originalLanguage: SupportedLocale;
+    content: string;
+    translatedContent?: string;
+    audioDataUrl?: string;
+  }) => void;
+  markMessageHeard: (messageId: string) => void;
+
+  // Commitments & Events (Care)
+  addCommitment: (input: {
+    title: string;
+    requestedBy?: string;
+    ownerName: string;
+    dueLabel: string;
+    category: CommitmentItem["category"];
+    visibility?: "family" | "private";
+    sourceLabel?: string;
+  }) => void;
+  updateCommitment: (commitmentId: string, patch: Partial<Pick<CommitmentItem, "title" | "dueLabel" | "ownerName" | "category" | "status">>) => void;
+  cancelCommitment: (commitmentId: string) => void;
+  toggleCommitmentStatus: (commitmentId: string) => void;
+  deleteCommitment: (commitmentId: string) => void;
+
+  addCareNote: (author: string, text: string) => void;
+  deleteCareNote: (noteId: string) => void;
+  addEmergencyContact: (contact: Omit<EmergencyContactEntry, "id">) => void;
+  removeEmergencyContact: (contactId: string) => void;
+
+  addEvent: (input: {
+    title: string;
+    dateLabel: string;
+    isoDate: string;
+    category: FamilyEvent["category"];
+    visibility?: "family" | "private";
+    notes?: string;
+  }) => void;
+  deleteEvent: (eventId: string) => void;
+
+  // Memories & StoryWorld
+  addMemory: (input: {
+    title: string;
+    category: MemoryCategory;
+    creatorName: string;
+    originalLanguage: SupportedLocale;
+    originalText: string;
+    translatedText?: string;
+    audioDataUrl?: string;
+    imageUrl?: string;
+    visibility: "family" | "private";
+    tags: string[];
+  }) => void;
+  toggleMemoryFavorite: (memoryId: string) => void;
+  deleteMemory: (memoryId: string) => void;
+
+  addStoryProject: (input: {
+    title: string;
+    narratorName: string;
+    originalLanguage: SupportedLocale;
+    originalAudioUrl?: string;
+    originalTranscript: string;
+    englishTranslation: string;
+    consentRecorded: boolean;
+    visibility: "family" | "private";
+  }) => StoryProject;
+  approveStoryboard: (storyId: string) => void;
+  deleteStoryProject: (storyId: string) => void;
+
+  // Safety (Scam Shield)
+  runScamCheck: (submittedText: string, imagePreviewName?: string, submittedUrl?: string) => ScamCheckRecord;
+  shareScamCheck: (checkId: string, memberName: string) => void;
+  deleteScamCheck: (checkId: string) => void;
+
+  // Documents
+  addDocument: (input: {
+    fileName: string;
+    fileType: string;
+    fileSizeBytes: number;
+    rawText: string;
+    visibility: "private" | "family";
+    summaryLanguage?: SupportedLocale;
+  }) => DocumentRecord;
+  deleteDocument: (docId: string) => void;
+
+  // Notifications
+  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => void;
+
+  // Conversation
+  appendConversationMessage: (msg: Omit<ConversationMessage, "id" | "timestamp">) => void;
+  clearConversation: () => void;
+
+  // Settings
+  updateSettings: (patch: Partial<Omit<PortalUserSettings, "voiceCloningEnabled">>) => void;
+}
+
+function extractSnapshot(s: PortalStoreState): PortalSnapshot {
+  return {
+    family: s.family,
+    members: s.members,
+    invitations: s.invitations,
+    messages: s.messages,
+    commitments: s.commitments,
+    events: s.events,
+    memories: s.memories,
+    stories: s.stories,
+    scamChecks: s.scamChecks,
+    documents: s.documents,
+    careNotes: s.careNotes ?? [],
+    notifications: s.notifications,
+    conversation: s.conversation,
+    settings: s.settings,
+  };
+}
+
+function commit<K extends keyof PortalSnapshot>(
+  set: (partial: Partial<PortalStoreState>) => void,
+  get: () => PortalStoreState,
+  patch: Pick<PortalSnapshot, K> | Partial<PortalSnapshot>,
+): void {
+  const mode = get().mode;
+  const next: PortalSnapshot = {
+    ...extractSnapshot(get()),
+    ...patch,
+  };
+  persistSnapshot(next, mode);
+  set(patch as Partial<PortalStoreState>);
+}
+
+export const usePortalStore = create<PortalStoreState>((set, get) => ({
+  ...createEmptySnapshot(),
+  hydrated: false,
+  mode: "production",
+
+  hydrate: (initialDisplayName, requestedMode = "production") => {
+    if (get().hydrated && get().mode === requestedMode) return;
+    const saved = readPersistedSnapshot(requestedMode);
+    const base =
+      saved ??
+      (requestedMode === "demo" ? createRajuDemoSnapshot() : createEmptySnapshot());
+    if (requestedMode === "demo" && !saved) {
+      persistSnapshot(base, "demo");
+    }
+    if (requestedMode !== "demo" && initialDisplayName && !base.settings.displayName) {
+      base.settings = { ...base.settings, displayName: initialDisplayName };
+    }
+    set({ ...base, hydrated: true, mode: requestedMode });
+  },
+
+  loadSampleFamilyPreview: () => {
+    const mode = get().mode;
+    const sample =
+      mode === "demo"
+        ? createRajuDemoSnapshot()
+        : createSamplePreviewSnapshot(get().settings.displayName);
+    persistSnapshot(sample, mode);
+    set({ ...sample, hydrated: true });
+  },
+
+  restoreDemoData: () => {
+    const demo = createRajuDemoSnapshot();
+    persistSnapshot(demo, "demo");
+    set({ ...demo, hydrated: true, mode: "demo" });
+  },
+
+  resetWorkspace: () => {
+    const mode = get().mode;
+    const next = mode === "demo" ? createRajuDemoSnapshot() : createEmptySnapshot();
+    persistSnapshot(next, mode);
+    set({ ...next, hydrated: true });
+  },
+
+  exportSnapshotJson: () => JSON.stringify(extractSnapshot(get()), null, 2),
+
+  createFamily: (name, symbol) => {
+    const cleanName = name.trim();
+    if (!cleanName) return;
+    const createdAt = nowIso();
+    const family: FamilySpace = {
+      id: uid("fam"),
+      name: cleanName,
+      symbol,
+      createdAt,
+      isSamplePreview: false,
+    };
+    const selfName = get().settings.displayName.trim() || "You";
+    const selfMember: FamilyMember = {
+      id: uid("mem"),
+      familyId: family.id,
+      name: selfName,
+      relationship: "Custom",
+      customRelationship: "Family Admin",
+      role: "admin",
+      preferredLanguage: get().settings.preferredLanguage,
+      status: "active",
+      shareMemories: true,
+      shareBriefings: true,
+      shareSafetyAlerts: true,
+      isCurrentUser: true,
+      joinedAt: createdAt,
+    };
+    commit(set, get, {
+      family,
+      members: [selfMember],
+      notifications: [
+        {
+          id: uid("ntf"),
+          title: `Created "${cleanName}"`,
+          detail: "Invite relatives with expiring links whenever you are ready.",
+          href: "/app/family",
+          read: false,
+          createdAt,
+        },
+        ...get().notifications,
+      ],
+    });
+  },
+
+  updateFamily: (patch) => {
+    const fam = get().family;
+    if (!fam) return;
+    commit(set, get, { family: { ...fam, ...patch } });
+  },
+
+  addMemberDirect: (input) => {
+    const fam = get().family;
+    const familyId = fam?.id ?? uid("fam");
+    const createdAt = nowIso();
+    const nextFamily =
+      fam ?? {
+        id: familyId,
+        name: "My Family Circle",
+        symbol: "bridge" as const,
+        createdAt,
+        isSamplePreview: false,
+      };
+    const member: FamilyMember = {
+      id: uid("mem"),
+      familyId,
+      name: input.name.trim(),
+      relationship: input.relationship,
+      customRelationship: input.customRelationship?.trim(),
+      role: input.role,
+      preferredLanguage: input.preferredLanguage,
+      birthday: input.birthday?.trim() || undefined,
+      bio: input.bio?.trim() || undefined,
+      status: "active",
+      shareMemories: true,
+      shareBriefings: true,
+      shareSafetyAlerts: true,
+      joinedAt: createdAt,
+    };
+    commit(set, get, {
+      family: nextFamily,
+      members: [...get().members, member],
+    });
+  },
+
+  updateMember: (memberId, patch) => {
+    commit(set, get, {
+      members: get().members.map((m) => (m.id === memberId ? { ...m, ...patch } : m)),
+    });
+  },
+
+  removeMember: (memberId) => {
+    commit(set, get, {
+      members: get().members.filter((m) => m.id !== memberId),
+    });
+  },
+
+  createInvitation: ({ recipientName, recipientEmail, relationship, role, expiresInDays = 7 }) => {
+    const fam = get().family;
+    const createdAt = nowIso();
+    const familyId = fam?.id ?? uid("fam");
+    const inv: FamilyInvitation = {
+      id: uid("inv"),
+      familyId,
+      token: uid("tok") + Math.random().toString(36).slice(2, 10),
+      recipientName: recipientName.trim(),
+      recipientEmail: recipientEmail.trim(),
+      relationship,
+      role,
+      status: "pending",
+      createdAt,
+      expiresAt: new Date(Date.now() + expiresInDays * 86_400_000).toISOString(),
+    };
+    const nextFamily =
+      fam ?? {
+        id: familyId,
+        name: "My Family Circle",
+        symbol: "bridge" as const,
+        createdAt,
+        isSamplePreview: false,
+      };
+    commit(set, get, {
+      family: nextFamily,
+      invitations: [inv, ...get().invitations],
+    });
+    return inv;
+  },
+
+  revokeInvitation: (invitationId) => {
+    commit(set, get, {
+      invitations: get().invitations.map((inv) =>
+        inv.id === invitationId ? { ...inv, status: "revoked" as const } : inv,
+      ),
+    });
+  },
+
+  resendInvitation: (invitationId) => {
+    const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+    commit(set, get, {
+      invitations: get().invitations.map((inv) =>
+        inv.id === invitationId ? { ...inv, status: "pending" as const, expiresAt } : inv,
+      ),
+    });
+  },
+
+  respondToInvitation: (invitationId, status) => {
+    commit(set, get, {
+      invitations: get().invitations.map((inv) =>
+        inv.id === invitationId ? { ...inv, status } : inv,
+      ),
+    });
+  },
+
+  acceptInvitationByToken: (token, accepterName) => {
+    const inv = get().invitations.find((i) => i.token === token);
+    if (!inv) return { ok: false, reason: "Invitation link was not found in this browser workspace." };
+    if (inv.status === "revoked") return { ok: false, reason: "This invitation was revoked." };
+    if (inv.status === "accepted") return { ok: false, reason: "This invitation has already been accepted." };
+    if (new Date(inv.expiresAt).getTime() < Date.now()) {
+      commit(set, get, {
+        invitations: get().invitations.map((i) =>
+          i.id === inv.id ? { ...i, status: "expired" as const } : i,
+        ),
+      });
+      return { ok: false, reason: "This invitation link has expired." };
+    }
+    const createdAt = nowIso();
+    const newMember: FamilyMember = {
+      id: uid("mem"),
+      familyId: inv.familyId,
+      name: accepterName.trim() || inv.recipientName,
+      relationship: inv.relationship,
+      role: inv.role,
+      preferredLanguage: "en-IN",
+      status: "active",
+      shareMemories: true,
+      shareBriefings: true,
+      shareSafetyAlerts: true,
+      joinedAt: createdAt,
+    };
+    commit(set, get, {
+      invitations: get().invitations.map((i) =>
+        i.id === inv.id ? { ...i, status: "accepted" as const } : i,
+      ),
+      members: [...get().members, newMember],
+    });
+    return { ok: true };
+  },
+
+  addMessage: (input) => {
+    const fam = get().family;
+    const msg: FamilyMessage = {
+      id: uid("msg"),
+      familyId: fam?.id ?? "local",
+      senderId: "self",
+      senderName: input.senderName.trim() || get().settings.displayName || "You",
+      kind: input.kind,
+      originalLanguage: input.originalLanguage,
+      content: input.content.trim(),
+      translatedContent: input.translatedContent?.trim() || undefined,
+      audioDataUrl: input.audioDataUrl,
+      heard: input.kind !== "voice",
+      createdAt: nowIso(),
+    };
+    commit(set, get, { messages: [msg, ...get().messages] });
+  },
+
+  markMessageHeard: (messageId) => {
+    commit(set, get, {
+      messages: get().messages.map((m) => (m.id === messageId ? { ...m, heard: true } : m)),
+    });
+  },
+
+  addCommitment: (input) => {
+    const item: CommitmentItem = {
+      id: uid("com"),
+      familyId: get().family?.id ?? "local",
+      title: input.title.trim(),
+      requestedBy: input.requestedBy?.trim() || undefined,
+      ownerName: input.ownerName.trim() || get().settings.displayName || "You",
+      dueLabel: input.dueLabel.trim() || "Upcoming",
+      category: input.category,
+      visibility: input.visibility ?? "family",
+      status: "pending",
+      sourceLabel: input.sourceLabel?.trim() || "Added manually",
+      createdAt: nowIso(),
+    };
+    commit(set, get, { commitments: [item, ...get().commitments] });
+  },
+
+  updateCommitment: (commitmentId, patch) => {
+    commit(set, get, {
+      commitments: get().commitments.map((c) =>
+        c.id === commitmentId ? { ...c, ...patch } : c,
+      ),
+    });
+  },
+
+  cancelCommitment: (commitmentId) => {
+    commit(set, get, {
+      commitments: get().commitments.map((c) =>
+        c.id === commitmentId ? { ...c, status: "cancelled" as const } : c,
+      ),
+    });
+  },
+
+  toggleCommitmentStatus: (commitmentId) => {
+    commit(set, get, {
+      commitments: get().commitments.map((c) => {
+        if (c.id !== commitmentId) return c;
+        const completed = c.status !== "completed";
+        return {
+          ...c,
+          status: completed ? "completed" : "pending",
+          completedAt: completed ? nowIso() : undefined,
+        };
+      }),
+    });
+  },
+
+  addCareNote: (author, text) => {
+    const note: CareNoteEntry = {
+      id: uid("cn"),
+      author: author.trim() || "Family member",
+      text: text.trim(),
+      createdAt: nowIso(),
+    };
+    commit(set, get, { careNotes: [note, ...(get().careNotes ?? [])] });
+  },
+
+  deleteCareNote: (noteId) => {
+    commit(set, get, {
+      careNotes: (get().careNotes ?? []).filter((n) => n.id !== noteId),
+    });
+  },
+
+  addEmergencyContact: (contact) => {
+    const next: EmergencyContactEntry = { id: uid("ec"), ...contact };
+    const existing = get().settings.emergencyContacts ?? [];
+    commit(set, get, {
+      settings: {
+        ...get().settings,
+        emergencyContacts: [...existing, next],
+        voiceCloningEnabled: false,
+      },
+    });
+  },
+
+  removeEmergencyContact: (contactId) => {
+    const existing = get().settings.emergencyContacts ?? [];
+    commit(set, get, {
+      settings: {
+        ...get().settings,
+        emergencyContacts: existing.filter((c) => c.id !== contactId),
+        voiceCloningEnabled: false,
+      },
+    });
+  },
+
+  deleteCommitment: (commitmentId) => {
+    commit(set, get, {
+      commitments: get().commitments.filter((c) => c.id !== commitmentId),
+    });
+  },
+
+  addEvent: (input) => {
+    const ev: FamilyEvent = {
+      id: uid("evt"),
+      familyId: get().family?.id ?? "local",
+      title: input.title.trim(),
+      dateLabel: input.dateLabel.trim(),
+      isoDate: input.isoDate,
+      category: input.category,
+      visibility: input.visibility ?? "family",
+      notes: input.notes?.trim() || undefined,
+      createdAt: nowIso(),
+    };
+    commit(set, get, { events: [ev, ...get().events] });
+  },
+
+  deleteEvent: (eventId) => {
+    commit(set, get, {
+      events: get().events.filter((e) => e.id !== eventId),
+    });
+  },
+
+  addMemory: (input) => {
+    const mem: MemoryEntry = {
+      id: uid("mry"),
+      familyId: get().family?.id ?? "local",
+      title: input.title.trim(),
+      category: input.category,
+      creatorName: input.creatorName.trim() || get().settings.displayName || "You",
+      originalLanguage: input.originalLanguage,
+      originalText: input.originalText.trim(),
+      translatedText: input.translatedText?.trim() || undefined,
+      audioDataUrl: input.audioDataUrl,
+      imageUrl: input.imageUrl,
+      visibility: input.visibility,
+      tags: input.tags,
+      createdAt: nowIso(),
+    };
+    commit(set, get, { memories: [mem, ...get().memories] });
+  },
+
+  toggleMemoryFavorite: (memoryId) => {
+    commit(set, get, {
+      memories: get().memories.map((m) =>
+        m.id === memoryId ? { ...m, favorite: !m.favorite } : m,
+      ),
+    });
+  },
+
+  deleteMemory: (memoryId) => {
+    commit(set, get, {
+      memories: get().memories.filter((m) => m.id !== memoryId),
+    });
+  },
+
+  addStoryProject: (input) => {
+    const createdAt = nowIso();
+    const project: StoryProject = {
+      id: uid("sty"),
+      familyId: get().family?.id ?? "local",
+      title: input.title.trim(),
+      narratorName: input.narratorName.trim() || "Family Elder",
+      originalLanguage: input.originalLanguage,
+      originalAudioUrl: input.originalAudioUrl,
+      originalTranscript: input.originalTranscript.trim(),
+      englishTranslation: input.englishTranslation.trim(),
+      summary: input.englishTranslation.trim().slice(0, 140) || input.originalTranscript.trim().slice(0, 140),
+      scenes: [
+        {
+          id: uid("sc"),
+          title: "Opening Moment",
+          caption: input.originalTranscript.trim().slice(0, 160) || "Original voice moment preserved intact.",
+          imageUrl: "/images/landing/storyworld-grandmother.jpg",
+          aiLabelled: true,
+        },
+        {
+          id: uid("sc"),
+          title: "The Heart of the Memory",
+          caption:
+            input.englishTranslation.trim().slice(0, 160) ||
+            "Draft illustration placeholder — awaits live image generation pipeline.",
+          imageUrl: "/images/landing/storyworld-frames.jpg",
+          aiLabelled: true,
+        },
+      ],
+      consentRecorded: input.consentRecorded,
+      storyboardApproved: false,
+      processingStages: [
+        { key: "audio_received", label: "Audio received", status: input.originalAudioUrl ? "completed" : "awaiting_backend" },
+        { key: "speech_transcription", label: "Speech transcription (Saaras)", status: input.originalTranscript.trim() ? "completed" : "awaiting_backend" },
+        { key: "language_translation", label: "Language translation (Mayura)", status: input.englishTranslation.trim() ? "completed" : "awaiting_backend" },
+        { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
+        { key: "scene_generation", label: "Scene generation", status: "awaiting_backend" },
+        { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
+        { key: "final_published", label: "Final story published", status: "pending" },
+      ],
+      visibility: input.visibility,
+      createdAt,
+    };
+    commit(set, get, { stories: [project, ...get().stories] });
+    return project;
+  },
+
+  approveStoryboard: (storyId) => {
+    commit(set, get, {
+      stories: get().stories.map((st) =>
+        st.id === storyId ? { ...st, storyboardApproved: true } : st,
+      ),
+    });
+  },
+
+  deleteStoryProject: (storyId) => {
+    commit(set, get, {
+      stories: get().stories.filter((st) => st.id !== storyId),
+    });
+  },
+
+  runScamCheck: (submittedText, imagePreviewName, submittedUrl) => {
+    const combined = [submittedText, submittedUrl].filter(Boolean).join(" ").trim();
+    const result = analyzeSuspiciousContent(combined, imagePreviewName);
+    const record: ScamCheckRecord = {
+      id: uid("scm"),
+      ...result,
+      submittedUrl: submittedUrl?.trim() || undefined,
+      createdAt: nowIso(),
+    };
+    commit(set, get, { scamChecks: [record, ...get().scamChecks] });
+    return record;
+  },
+
+  shareScamCheck: (checkId, memberName) => {
+    commit(set, get, {
+      scamChecks: get().scamChecks.map((sc) =>
+        sc.id === checkId ? { ...sc, sharedWithMemberName: memberName } : sc,
+      ),
+      notifications: [
+        {
+          id: uid("ntf"),
+          title: `Marked scam check to share with ${memberName}`,
+          detail: "Recorded locally. Live encrypted push delivery activates when backend APIs are connected.",
+          href: "/app/safety",
+          read: false,
+          createdAt: nowIso(),
+        },
+        ...get().notifications,
+      ],
+    });
+  },
+
+  deleteScamCheck: (checkId) => {
+    commit(set, get, {
+      scamChecks: get().scamChecks.filter((sc) => sc.id !== checkId),
+    });
+  },
+
+  addDocument: (input) => {
+    const insights = extractDocumentInsights(
+      input.fileName,
+      input.fileType,
+      input.fileSizeBytes,
+      input.rawText,
+      input.visibility,
+    );
+    const doc: DocumentRecord = {
+      id: uid("doc"),
+      ...insights,
+      summaryLanguage: input.summaryLanguage ?? "en-IN",
+      createdAt: nowIso(),
+    };
+    commit(set, get, { documents: [doc, ...get().documents] });
+    return doc;
+  },
+
+  deleteDocument: (docId) => {
+    commit(set, get, {
+      documents: get().documents.filter((d) => d.id !== docId),
+    });
+  },
+
+  markNotificationRead: (id) => {
+    commit(set, get, {
+      notifications: get().notifications.map((n) => (n.id === id ? { ...n, read: true } : n)),
+    });
+  },
+
+  markAllNotificationsRead: () => {
+    commit(set, get, {
+      notifications: get().notifications.map((n) => ({ ...n, read: true })),
+    });
+  },
+
+  appendConversationMessage: (msg) => {
+    const next: ConversationMessage = {
+      id: uid("chat"),
+      ...msg,
+      timestamp: nowIso(),
+    };
+    commit(set, get, {
+      conversation: [...get().conversation.slice(-49), next],
+    });
+  },
+
+  clearConversation: () => {
+    commit(set, get, { conversation: [] });
+  },
+
+  updateSettings: (patch) => {
+    commit(set, get, {
+      settings: {
+        ...get().settings,
+        ...patch,
+        // Hard safety invariant: voice cloning stays OFF
+        voiceCloningEnabled: false,
+      },
+    });
+  },
+}));
