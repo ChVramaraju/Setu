@@ -148,6 +148,7 @@ describe("Portal navigation, Home honesty, Voice overlay & safety locks", () => 
     expect(getPublicFeatureFlags().voiceCloningEnabled).toBe(false);
     expect(getPublicFeatureFlags().whatsappNotificationsEnabled).toBe(false);
     expect(getPublicFeatureFlags().voiceCallingEnabled).toBe(false);
-    expect(SETU_CONTRACT_REGISTRY.length).toBe(20);
+    expect(SETU_CONTRACT_REGISTRY.length).toBe(24);
+    expect(SETU_CONTRACT_REGISTRY.every((entry) => entry.path.startsWith("/api/"))).toBe(true);
   });
 });

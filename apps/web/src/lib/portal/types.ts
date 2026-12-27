@@ -241,6 +241,7 @@ export interface ConsentPreferences {
   notifications: boolean;
   whatsapp_notifications: false; // Capability-locked until provider backend active
   voice_calling: false; // Capability-locked until provider backend active
+  voice_cloning?: false; // Capability-locked off by default
 }
 
 export interface PortalUserSettings {
@@ -281,7 +282,7 @@ export interface PortalSnapshot {
 
 export interface BriefingItem {
   id: string;
-  kind: "commitment" | "voice" | "event" | "memory" | "starter";
+  kind: "commitment" | "voice" | "event" | "memory" | "story" | "starter";
   title: string;
   detail: string;
   source: string;

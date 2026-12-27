@@ -1,13 +1,24 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { getServerSession } from "@/lib/auth/session";
 
 const ttsRequestSchema = z.object({
-  text: z.string().trim().min(1).max(1500),
+  text: z.string().trim().min(1).max(2500),
   language: z.string().trim().min(2).max(16).default("en-IN"),
   speaker: z.string().trim().max(40).optional(),
+  pace: z.number().min(0.5).max(2.0).default(0.96),
 });
 
+function errorResponse(code: string, message: string, status: number, retryable = false) {
+  return NextResponse.json({ code, message, status, retryable }, { status });
+}
+
 export async function POST(request: Request) {
+  const session = await getServerSession();
+  if (!session.authenticated) {
+    return errorResponse("AUTH_REQUIRED", "Sign in to use Setu voice synthesis.", 401);
+  }
+
   const apiKey = process.env.SARVAM_API_KEY?.trim();
   if (!apiKey) {
     return NextResponse.json(
@@ -25,16 +36,16 @@ export async function POST(request: Request) {
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ error: "INVALID_JSON" }, { status: 400 });
+    return errorResponse("INVALID_JSON", "Invalid request body.", 400);
   }
 
   const parsed = ttsRequestSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: "VALIDATION_ERROR" }, { status: 400 });
+    return errorResponse("VALIDATION_ERROR", "Text must be between 1 and 2500 characters.", 400);
   }
 
-  const { text, language, speaker } = parsed.data;
-  const model = process.env.SARVAM_TTS_MODEL?.trim() || "bulbul:v3";
+  const { text, language, speaker, pace } = parsed.data;
+  const model = process.env.SARVAM_TTS_MODEL?.trim() || "bulbul:v4-flash";
 
   try {
     const upstream = await fetch("https://api.sarvam.ai/text-to-speech", {
@@ -45,32 +56,41 @@ export async function POST(request: Request) {
       },
       body: JSON.stringify({
         text,
-        target_language_code: language,
+        language_code: language,
         model,
-        speaker: speaker || "meera",
-        pace: 0.96,
+        ...(speaker ? { speaker } : {}),
+        pace,
+        speech_sample_rate: 24000,
+        output_audio_codec: "wav",
       }),
-      signal: request.signal,
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]),
     });
 
     if (!upstream.ok) {
-      return NextResponse.json(
-        { error: "UPSTREAM_ERROR", status: upstream.status },
-        { status: 502 },
+      return errorResponse(
+        "UPSTREAM_ERROR",
+        "Sarvam TTS service did not complete this request.",
+        502,
+        upstream.status === 429 || upstream.status >= 500,
       );
     }
 
     const data = (await upstream.json()) as { audios?: string[] };
     const audioBase64 = data.audios?.[0];
     if (!audioBase64) {
-      return NextResponse.json({ error: "EMPTY_AUDIO" }, { status: 502 });
+      return errorResponse("EMPTY_AUDIO", "Sarvam TTS returned no audio frames.", 502, true);
     }
 
-    return NextResponse.json({ audioBase64, model, mimeType: "audio/wav" });
+    return NextResponse.json({
+      configured: true,
+      audioBase64,
+      model,
+      mimeType: "audio/wav",
+    });
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      return NextResponse.json({ error: "ABORTED" }, { status: 499 });
+    if (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) {
+      return errorResponse("ABORTED", "Voice synthesis request timed out or was cancelled.", 504, true);
     }
-    return NextResponse.json({ error: "NETWORK_ERROR" }, { status: 502 });
+    return errorResponse("NETWORK_ERROR", "Could not reach Sarvam TTS API.", 502, true);
   }
 }

@@ -58,6 +58,7 @@ export async function setuApiRequest<T>(
   try {
     const response = await fetch(url, {
       method,
+      credentials: "include",
       headers: {
         Accept: "application/json",
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -76,22 +77,38 @@ export async function setuApiRequest<T>(
     }
 
     if (!response.ok) {
+      const obj = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : null;
+      const nestedErr =
+        obj && typeof obj.error === "object" && obj.error !== null
+          ? (obj.error as Record<string, unknown>)
+          : null;
+      const code =
+        typeof obj?.code === "string"
+          ? obj.code
+          : typeof nestedErr?.code === "string"
+            ? nestedErr.code
+            : typeof obj?.error === "string"
+              ? obj.error
+              : `HTTP_${response.status}`;
       const msg =
-        typeof payload === "object" &&
-        payload !== null &&
-        "message" in payload &&
-        typeof (payload as { message: unknown }).message === "string"
-          ? (payload as { message: string }).message
-          : `Request failed (${response.status}).`;
+        typeof obj?.message === "string"
+          ? obj.message
+          : typeof nestedErr?.message === "string"
+            ? nestedErr.message
+            : `Request failed (${response.status}).`;
+      const retryable =
+        typeof obj?.retryable === "boolean"
+          ? obj.retryable
+          : response.status >= 500 || response.status === 429;
 
       return {
         ok: false,
         data: null,
         error: {
-          code: `HTTP_${response.status}`,
+          code,
           message: msg,
           status: response.status,
-          retryable: response.status >= 500 || response.status === 429,
+          retryable,
         },
         adapter: "remote",
         requestId,
