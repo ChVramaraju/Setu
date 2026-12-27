@@ -1,0 +1,118 @@
+import re
+from pathlib import PurePosixPath
+from typing import Any
+
+import httpx
+
+from app.core.config import Settings
+from app.core.errors import ApiAppError
+
+ALLOWED_BUCKETS: dict[str, frozenset[str]] = {
+    "setu-memories": frozenset(
+        {
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "audio/webm",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/wav",
+            "audio/ogg",
+        }
+    ),
+    "setu-voice": frozenset(
+        {"audio/webm", "audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg"}
+    ),
+    "setu-documents": frozenset(
+        {"application/pdf", "image/jpeg", "image/png", "image/webp", "text/plain", "text/csv"}
+    ),
+    "setu-storyworld": frozenset(
+        {
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "audio/webm",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/wav",
+            "video/mp4",
+        }
+    ),
+}
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\-]+")
+
+
+def validate_upload_metadata(
+    *,
+    bucket: str,
+    mime_type: str,
+    size_bytes: int,
+    max_bytes: int = 26_214_400,
+) -> None:
+    allowed = ALLOWED_BUCKETS.get(bucket)
+    if allowed is None:
+        raise ApiAppError(
+            code="INVALID_BUCKET",
+            message=f"Unknown bucket '{bucket}'.",
+            status_code=400,
+        )
+    if mime_type not in allowed:
+        raise ApiAppError(
+            code="UNSUPPORTED_MEDIA_TYPE",
+            message=f"MIME type '{mime_type}' is not allowed in bucket '{bucket}'.",
+            status_code=400,
+        )
+    if size_bytes <= 0 or size_bytes > max_bytes:
+        raise ApiAppError(
+            code="INVALID_FILE_SIZE",
+            message=f"File size must be between 1 byte and {max_bytes} bytes.",
+            status_code=400,
+        )
+
+
+def build_private_storage_key(
+    *,
+    scope_id: str,
+    owner_user_id: str,
+    file_name: str,
+    object_id: str,
+) -> str:
+    """Path convention matching `20261227000002_rls_and_storage_policies.sql`:
+    `<family_id_or_personal>/<owner_user_id>/<object_id>-<sanitized_name>`.
+    """
+    base = PurePosixPath(file_name.replace("\\", "/")).name or "upload.bin"
+    clean = _SAFE_NAME_RE.sub("_", base).strip("._")[:120] or "upload.bin"
+    return f"{scope_id}/{owner_user_id}/{object_id}-{clean}"
+
+
+class PrivateStorageAdapter:
+    """Supabase private-bucket signed URL adapter (never exposes public URLs)."""
+
+    def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None):
+        self._settings = settings
+        self._transport = transport
+
+    async def create_signed_upload_url(self, bucket: str, storage_key: str) -> str | None:
+        if not self._settings.storage_signing_configured:
+            return None
+        url = f"{self._settings.storage_url}/object/upload/sign/{bucket}/{storage_key}"
+        headers = {
+            "apikey": self._settings.supabase_service_role_key,
+            "Authorization": f"Bearer {self._settings.supabase_service_role_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
+            resp = await client.post(url, headers=headers, json={})
+        if resp.status_code >= 400:
+            raise ApiAppError(
+                code="STORAGE_SIGN_FAILED",
+                message="Could not generate a signed upload URL right now.",
+                status_code=502,
+                retryable=True,
+            )
+        data: dict[str, Any] = resp.json()
+        signed_path = data.get("url")
+        if isinstance(signed_path, str) and signed_path.startswith("/"):
+            return f"{self._settings.storage_url}{signed_path}"
+        return None
