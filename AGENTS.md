@@ -33,5 +33,13 @@ Verify current provider documentation and actual API behaviour. Never claim an i
 ## Change discipline
 Inspect existing files before editing. Avoid broad rewrites and unrelated formatting. Add/update tests and documentation with every meaningful change. Never delete user work or rewrite Git history without explicit approval.
 
+## Git and release policy (permanent)
+- NEVER push or commit directly to `main`, and NEVER merge individual feature/workstream branches directly into `main`.
+- Push work only to the respective ownership branch (`sanjit/frontend`, `ramaraju/backend`, `nikhil/database`, `sanjay/ai-ml`), or a scoped sub-branch targeting its parent only when an explicitly reviewed dependency requires it.
+- `develop` is the only integration branch and the only release candidate once fully integrated and verified (real DB, auth, APIs, AI, frontend wiring, security/RLS, and automated tests).
+- A push to a workstream branch or an individual PR does NOT mean the application is integrated or production-ready.
+- Preserve existing open PRs (#20, #21, #22, #23, #24); never close, overwrite, or merge them blindly, and respect stacked PR dependencies (PR #24 → PR #20 → `develop`).
+- Open exactly one final release PR (`develop` → `main`) only after the entire application is developed and verified on `develop`, and wait for explicit owner approval before merging.
+
 ## Reporting
 Summarise files changed, tests run, known limitations and any decisions that need owner approval. Distinguish implemented, mocked, planned and verified capabilities.

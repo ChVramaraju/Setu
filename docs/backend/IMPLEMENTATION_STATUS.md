@@ -10,11 +10,11 @@
 
 | Workstream | Branch | Location | Status |
 | :--- | :--- | :--- | :--- |
-| Frontend (Stage 0–3, `/demo`, Visual Transformation) | `sanjit/frontend` | PR #20 (`OPEN`, `6703d16`) | Untouched, awaiting owner review |
-| Auth Follow-up Fixes | `sanjit/auth-integration` | `.tmp/worktrees/auth-fix` | Verified (`typecheck`, `lint`, `29/29` Vitest, `build`, live Google OAuth E2E!) |
-| Database Schema, Migrations & RLS | `nikhil/database` | `.tmp/worktrees/db` | 3 migrations applied live on `setu-dev`; RLS isolation test PASSED |
-| Backend API (FastAPI `/api/v1`) | `ramaraju/backend` | `.tmp/worktrees/api` | All 7 modules, 36-table ORM, PostgREST+asyncpg gateway, tests/lint/mypy |
-| AI / ML Sarvam Adapters | `sanjay/ai-ml` | `.tmp/worktrees/ai` | Validated `docs.sarvam.ai` client + mocked tests |
+| Frontend (Stage 0–3, `/demo`, Visual Transformation) | `sanjit/frontend` | [PR #20](https://github.com/ChVramaraju/Setu/pull/20) (`OPEN`, `MERGEABLE`, `6703d16` → `develop`) | Preserved, awaiting owner review |
+| Auth Follow-up Fixes | `sanjit/auth-integration` | [PR #24](https://github.com/ChVramaraju/Setu/pull/24) (`OPEN`, `MERGEABLE`, `8efb526` → `sanjit/frontend`) | Stacked on PR #20; verified (`typecheck`, `lint`, `29/29` Vitest, `build`, live Google OAuth E2E) |
+| Database Schema, Migrations & RLS | `nikhil/database` | [PR #21](https://github.com/ChVramaraju/Setu/pull/21) (`OPEN`, `MERGEABLE`, `3f26c55` → `develop`) | 3 migrations applied live on `setu-dev`; RLS isolation test PASSED |
+| Backend API (FastAPI `/api/v1`) | `ramaraju/backend` | [PR #22](https://github.com/ChVramaraju/Setu/pull/22) (`OPEN`, `MERGEABLE`, `8d13917` → `develop`) | All 7 modules, 36-table ORM, PostgREST+asyncpg gateway, `ruff`/`mypy`/`21/21` pytest |
+| AI / ML Sarvam Adapters | `sanjay/ai-ml` | [PR #23](https://github.com/ChVramaraju/Setu/pull/23) (`OPEN`, `MERGEABLE`, `9e0b5ab` → `develop`) | Validated `docs.sarvam.ai` client + `6/6` mocked tests |
 
 ---
 
@@ -58,3 +58,38 @@
 - Path traversal blocked in `build_private_storage_key()`.
 - Rate limiting (`SlidingWindowRateLimiter`) applied to AI/safety/briefing routes.
 - All 36 `public` tables have RLS enabled (`71` public policies + `3` private storage policies) and `anon` revoked.
+
+---
+
+## 5. Permanent Git and Release Policy (Mandatory)
+
+This policy applies permanently to all developers, AI agents, and future tasks:
+
+1. **NEVER** push code directly into `main`.
+2. **NEVER** commit directly to `main`.
+3. **NEVER** merge individual feature or workstream branches directly into `main`.
+4. Every workstream pushes only to its ownership branch: `sanjit/frontend`, `ramaraju/backend`, `nikhil/database`, or `sanjay/ai-ml`.
+5. Workstream PRs target `develop`, except where an explicitly reviewed dependency requires a different intermediate target (for example, PR #24 stacked on `sanjit/frontend`).
+6. `develop` is the **only** integration branch.
+7. All frontend, backend, database, authentication, and AI/ML integration happens in `develop`.
+8. Resolve integration conflicts carefully without overwriting another developer's work.
+9. Verify the complete integrated application in `develop` (real database connectivity, authentication, APIs, AI integrations, frontend connections, security/RLS, and automated tests).
+10. Do **not** open the final release PR until the entire application is developed and verified in `develop`.
+
+**Status principle:** A successful push to a workstream branch does **not** mean the application is integrated. A successful individual PR does **not** mean the application is production-ready. **The only release candidate is the fully integrated and verified `develop` branch.**
+
+### Existing PR Preservation & Integration Order
+
+Preserve PRs **#20, #21, #22, #23, and #24** — do not close, overwrite, or merge them blindly:
+
+- **PR #24 (`sanjit/auth-integration` → `sanjit/frontend`)** depends on **PR #20 (`sanjit/frontend` → `develop`)**. Merge PR #24 into `sanjit/frontend` **before** merging PR #20 into `develop` (or, if PR #20 merges first, retarget PR #24 to `develop` before merging) so the 7 auth fixes are neither lost nor duplicated.
+- **PR #21 (`nikhil/database` → `develop`)**, **PR #22 (`ramaraju/backend` → `develop`)**, and **PR #23 (`sanjay/ai-ml` → `develop`)** merge into `develop` independently; during integration, reconcile cross-boundary items (such as `apps/web/src/services/contracts.ts` `/v1/...` vs canonical `/api/v1/...` and shared Sarvam client alignment between `agents/sarvam/client.py` and `apps/api/app/integrations/sarvam.py`).
+
+### Final Release Procedure
+
+Only when the entire Setu application is integrated and verified in `develop`:
+1. Confirm `develop` contains the complete, verified application.
+2. Open **exactly one** final release PR: `develop` → `main`.
+3. Attach the complete verification report.
+4. Wait for explicit project owner approval before merging.
+
