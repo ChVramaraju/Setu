@@ -1,7 +1,10 @@
+import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 SupportedLocale = Literal[
     "en-IN",
@@ -63,10 +66,18 @@ class CreateFamilyRequest(CamelModel):
 
 class CreateInvitationRequest(CamelModel):
     recipient_name: str = Field(min_length=1, max_length=120, alias="recipientName")
-    recipient_email: str = Field(min_length=3, max_length=320, alias="recipientEmail")
+    recipient_email: str = Field(min_length=5, max_length=320, alias="recipientEmail")
     relationship: str = Field(min_length=1, max_length=64)
     role: ExtendedFamilyRole = "adult"
     expires_in_days: int = Field(default=7, ge=1, le=30, alias="expiresInDays")
+
+    @field_validator("recipient_email")
+    @classmethod
+    def validate_email_format(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _EMAIL_RE.match(normalized):
+            raise ValueError("Enter a valid email address.")
+        return normalized
 
 
 class UpdateMemberPermissionsRequest(CamelModel):
@@ -149,6 +160,7 @@ class DocumentUploadRequest(CamelModel):
     file_name: str = Field(min_length=1, max_length=255, alias="fileName")
     mime_type: str = Field(alias="mimeType")
     size_bytes: int = Field(gt=0, le=26_214_400, alias="sizeBytes")
+    family_id: str | None = Field(default=None, alias="familyId")
     category: Literal[
         "insurance",
         "medical",
@@ -186,5 +198,125 @@ class AssistantChatRequest(CamelModel):
     family_id: str | None = Field(default=None, alias="familyId")
 
 
-# Re-export marker to keep linter calm if EmailStr is added in a future PR.
-_ = EmailStr
+class VoiceSessionCreateRequest(CamelModel):
+    locale: SupportedLocale = "en-IN"
+    family_id: str | None = Field(default=None, alias="familyId")
+
+
+class VoiceSessionUpdateRequest(CamelModel):
+    state: Literal["idle", "listening", "thinking", "speaking", "muted", "ended"]
+
+
+class AssistantTtsRequest(CamelModel):
+    text: str = Field(min_length=1, max_length=2500)
+    language: SupportedLocale = "en-IN"
+    speaker: str | None = Field(default=None, max_length=40)
+    pace: float = Field(default=1.0, ge=0.5, le=2.0)
+
+
+class AssistantTranslateRequest(CamelModel):
+    text: str = Field(min_length=1, max_length=1000)
+    source_language: SupportedLocale = Field(alias="sourceLanguage")
+    target_language: SupportedLocale = Field(alias="targetLanguage")
+    mode: Literal["formal", "colloquial", "code-mixed"] = "formal"
+
+
+class DeletionRequestBody(CamelModel):
+    scope: Literal["account", "family_data", "voice_assets", "documents"] = "account"
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class CreateTrustedContactRequest(CamelModel):
+    contact_name: str = Field(min_length=1, max_length=120, alias="contactName")
+    relation_label: str = Field(min_length=1, max_length=64, alias="relationLabel")
+    phone_number: str = Field(min_length=6, max_length=32, alias="phoneNumber")
+    is_emergency_ref: bool = Field(default=False, alias="isEmergencyRef")
+
+
+class UpdateFamilyRequest(CamelModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+    symbol: Literal["bridge", "tree", "lamp", "lotus"] | None = None
+    default_language: SupportedLocale | None = Field(default=None, alias="defaultLanguage")
+
+
+class UpdateInvitationStatusRequest(CamelModel):
+    status: Literal["revoked"]
+
+
+class AcceptInvitationRequest(CamelModel):
+    token: str = Field(min_length=16, max_length=128)
+
+
+class CreateMessageRequest(CamelModel):
+    kind: Literal["text", "voice", "announcement", "checkin"] = "text"
+    original_language: SupportedLocale = Field(default="en-IN", alias="originalLanguage")
+    original_content: str = Field(min_length=1, max_length=8000, alias="originalContent")
+    translated_content: str | None = Field(default=None, max_length=8000, alias="translatedContent")
+
+
+class UpdateCommitmentRequest(CamelModel):
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    requested_by: str | None = Field(default=None, max_length=120, alias="requestedBy")
+    due_at: datetime | None = Field(default=None, alias="dueAt")
+    due_label: str | None = Field(default=None, max_length=80, alias="dueLabel")
+    category: (
+        Literal["promise", "task", "reminder", "bill", "travel", "follow-up", "medication"] | None
+    ) = None
+    visibility: Visibility | None = None
+
+
+class CommitmentStatusUpdateRequest(CamelModel):
+    status: Literal["pending", "completed", "cancelled", "rescheduled"]
+
+
+class CreateEventRequest(CamelModel):
+    title: str = Field(min_length=1, max_length=200)
+    event_date: str = Field(min_length=10, max_length=32, alias="eventDate")
+    date_label: str = Field(default="Upcoming", max_length=80, alias="dateLabel")
+    category: Literal["birthday", "appointment", "visit", "milestone", "festival", "celebration"]
+    visibility: Visibility = "family"
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class CreateReminderRequest(CamelModel):
+    title: str = Field(min_length=1, max_length=200)
+    schedule_label: str = Field(default="Once", max_length=80, alias="scheduleLabel")
+    channel: Literal["in-app", "push"] = "in-app"
+    category: Literal["medication", "appointment", "bill", "birthday", "routine", "promise"] = (
+        "routine"
+    )
+    enabled: bool = True
+    next_trigger_at: datetime | None = Field(default=None, alias="nextTriggerAt")
+
+
+class UpdateMemoryRequest(CamelModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    translated_text: str | None = Field(default=None, max_length=12_000, alias="translatedText")
+    visibility: Visibility | None = None
+    favorite: bool | None = None
+    tags: list[str] | None = Field(default=None, max_length=20)
+
+
+class UpdateStoryRequest(CamelModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    english_translation: str | None = Field(
+        default=None, max_length=20_000, alias="englishTranslation"
+    )
+    storyboard_approved: bool | None = Field(default=None, alias="storyboardApproved")
+    visibility: Visibility | None = None
+
+
+class ShareSafetyAnalysisRequest(CamelModel):
+    family_id: str = Field(alias="familyId")
+    shared_with_user_id: str = Field(alias="sharedWithUserId")
+    note: str | None = Field(default=None, max_length=400)
+
+
+class DocumentExtractLocalRequest(CamelModel):
+    file_name: str = Field(min_length=1, max_length=255, alias="fileName")
+    text: str = Field(min_length=1, max_length=32_000)
+
+
+class DocumentQuestionRequest(CamelModel):
+    question: str = Field(min_length=1, max_length=1000)

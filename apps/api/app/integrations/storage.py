@@ -102,8 +102,23 @@ class PrivateStorageAdapter:
             "Authorization": f"Bearer {self._settings.supabase_service_role_key}",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
-            resp = await client.post(url, headers=headers, json={})
+        try:
+            async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
+                resp = await client.post(url, headers=headers, json={})
+        except httpx.TimeoutException as exc:
+            raise ApiAppError(
+                code="STORAGE_TIMEOUT",
+                message="Storage signing request timed out.",
+                status_code=504,
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise ApiAppError(
+                code="STORAGE_UNREACHABLE",
+                message="Could not reach Supabase Storage.",
+                status_code=502,
+                retryable=True,
+            ) from exc
         if resp.status_code >= 400:
             raise ApiAppError(
                 code="STORAGE_SIGN_FAILED",

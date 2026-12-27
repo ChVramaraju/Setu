@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings
-from app.core.db import _normalize_sqlalchemy_url
+from app.core.db import _normalize_dsn_pair, _normalize_sqlalchemy_url
 from app.core.logging import sanitize_value
 from app.core.rate_limit import rate_limiter
 from app.domain.briefing import build_pre_call_briefing
@@ -31,6 +31,14 @@ FAKE_USER = AuthenticatedUser(
 
 def test_orm_metadata_matches_all_36_schema_tables() -> None:
     assert len(Base.metadata.tables) == 36
+    assert any(
+        c.name == "uq_consent_records_user_purpose"
+        for c in Base.metadata.tables["consent_records"].constraints
+    )
+    assert any(
+        c.name == "ck_stories_consent_required"
+        for c in Base.metadata.tables["stories"].constraints
+    )
 
 
 def test_sqlalchemy_url_normalization_enables_ssl_for_supabase() -> None:
@@ -38,12 +46,22 @@ def test_sqlalchemy_url_normalization_enables_ssl_for_supabase() -> None:
     dummy_auth = "placeholder"
     sample_dsn = (
         f"postgresql://{dummy_user}:{dummy_auth}"
-        "@aws-1-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
+        "@aws-1-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require&pgbouncer=true"
     )
     url, use_ssl = _normalize_sqlalchemy_url(sample_dsn)
+    asyncpg_url, sa_url, pair_ssl = _normalize_dsn_pair(sample_dsn)
     assert url.startswith("postgresql+asyncpg://")
+    assert asyncpg_url.startswith("postgresql://")
+    assert "pgbouncer=" not in asyncpg_url
     assert "sslmode=" not in url
-    assert use_ssl is True
+    assert sa_url == url
+    assert use_ssl is True and pair_ssl is True
+
+    _, _, disable_ssl = _normalize_dsn_pair(
+        f"postgresql://{dummy_user}:{dummy_auth}"
+        "@aws-1-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=disable"
+    )
+    assert disable_ssl is False
 
 
 def test_log_sanitizer_redacts_secrets_and_bearer_tokens() -> None:
@@ -202,3 +220,126 @@ def test_sarvam_provider_mock_transport_and_error_redaction() -> None:
     )
     assert out["reply"] == "Stay safe."
     assert out["source"] == "sarvam-105b"
+
+
+def test_hardened_postgrest_error_mapping_and_delete_row_check() -> None:
+    from app.core.errors import ApiAppError
+    from app.repositories.data_gateway import DataGateway
+
+    def unauth_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="Unauthorized plain text")
+
+    settings = Settings(
+        supabase_url="https://zehysvtsqcsfaimjdiqk.supabase.co",
+        supabase_anon_key="sb_publishable_test_only",
+    )
+    rest = SupabaseRestClient(settings, transport=httpx.MockTransport(unauth_handler))
+    import pytest
+
+    with pytest.raises(ApiAppError) as exc_info:
+        asyncio.run(rest.request("GET", "families", bearer_token="expired.jwt"))
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.code == "TOKEN_INVALID_OR_EXPIRED"
+
+    gw = DataGateway(settings)
+
+    def empty_delete(_req: httpx.Request) -> httpx.Response:
+        assert _req.headers.get("prefer") == "return=representation"
+        return httpx.Response(200, json=[])
+
+    gw._rest = SupabaseRestClient(settings, transport=httpx.MockTransport(empty_delete))
+    deleted = asyncio.run(
+        gw.delete_rows(
+            FAKE_USER,
+            "trusted_contacts",
+            sql="DELETE FROM public.trusted_contacts WHERE id = $1::uuid",
+            sql_params=(FAKE_USER.user_id,),
+            rest_params={"id": f"eq.{FAKE_USER.user_id}"},
+        )
+    )
+    assert deleted is False
+
+
+def test_security_regressions_child_perms_story_jobs_and_safety_idor() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    app.dependency_overrides[require_auth] = lambda: FAKE_USER
+    try:
+        # Child cannot receive adult-only permissions
+        with patch(
+            "app.api.v1.families.DataGateway.select_rows",
+            new=AsyncMock(return_value=[{"id": FAKE_USER.user_id, "role": "child"}]),
+        ):
+            r_child = client.patch(
+                f"/api/v1/families/{FAKE_USER.user_id}/members/{FAKE_USER.user_id}/permissions",
+                json={"canViewSharedDocuments": True},
+            )
+            assert r_child.status_code == 400
+            assert r_child.json()["code"] == "CHILD_SAFETY_POLICY"
+
+        # Nonexistent/unauthorized story jobs must return 404 (no fabricated steps)
+        with patch("app.api.v1.vault.DataGateway.select_rows", new=AsyncMock(return_value=[])):
+            r_story = client.get(f"/api/v1/stories/{FAKE_USER.user_id}/jobs")
+            assert r_story.status_code == 404
+
+        # Sharing someone else's safety analysis returns 404
+        with patch("app.api.v1.safety.DataGateway.select_rows", new=AsyncMock(return_value=[])):
+            r_share = client.post(
+                f"/api/v1/safety/analyses/{FAKE_USER.user_id}/share",
+                json={
+                    "familyId": FAKE_USER.user_id,
+                    "sharedWithUserId": "22222222-2222-4222-8222-222222222222",
+                },
+            )
+            assert r_share.status_code == 404
+
+        # Missing notification read returns 404
+        with patch(
+            "app.api.v1.notifications.DataGateway.update_rows",
+            new=AsyncMock(return_value=None),
+        ):
+            r_notif = client.patch(f"/api/v1/notifications/{FAKE_USER.user_id}/read")
+            assert r_notif.status_code == 404
+
+        # Invitation strips token_hash even if PostgREST echoes it
+        with patch(
+            "app.api.v1.families.DataGateway.insert_row",
+            new=AsyncMock(
+                return_value={
+                    "id": "inv-1",
+                    "token_hash": "secret-digest",
+                    "recipient_name": "Nanna",
+                }
+            ),
+        ):
+            r_inv = client.post(
+                f"/api/v1/families/{FAKE_USER.user_id}/invitations",
+                json={
+                    "recipientName": "Nanna",
+                    "recipientEmail": "nanna@example.invalid",
+                    "relationship": "Father",
+                    "role": "adult",
+                },
+            )
+            assert r_inv.status_code == 201
+            assert "token_hash" not in r_inv.json()
+            assert "inviteToken" in r_inv.json()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_sarvam_provider_rejects_empty_audio_and_honors_retry_after() -> None:
+    import pytest
+
+    from app.core.errors import ApiAppError
+
+    def empty_tts(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"audios": []})
+
+    provider = SarvamProvider(
+        "test-key", backoff_base_seconds=0.0, transport=httpx.MockTransport(empty_tts)
+    )
+    with pytest.raises(ApiAppError) as exc_info:
+        asyncio.run(provider.synthesize("Hello", language_code="en-IN"))
+    assert exc_info.value.code == "PROVIDER_EMPTY_AUDIO"
+    assert provider._retry_delay(0, httpx.Response(429, headers={"Retry-After": "3"})) == 3.0

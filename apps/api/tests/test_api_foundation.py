@@ -15,9 +15,10 @@ def test_liveness_includes_request_id() -> None:
 
 def test_readiness_reports_honest_configuration_flags() -> None:
     response = client.get("/health/ready")
-    assert response.status_code == 200
+    assert response.status_code in (200, 503)
     body = response.json()
     assert body["service"] == "setu-api"
+    assert body["status"] == ("ready" if response.status_code == 200 else "degraded")
     assert "databaseConfigured" in body
     assert "authConfigured" in body
     assert "sarvamConfigured" in body

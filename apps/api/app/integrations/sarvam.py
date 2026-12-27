@@ -7,6 +7,8 @@ Validated against https://docs.sarvam.ai/ on 2026-12-27:
   - Sarvam 105B:  POST /v2/chat/completions   (model: sarvam-105b)
 """
 
+import asyncio
+import random
 from typing import Any, Literal
 
 import httpx
@@ -27,13 +29,25 @@ class SarvamProvider:
         base_url: str = "https://api.sarvam.ai",
         timeout_seconds: float = 20.0,
         max_retries: int = 2,
+        backoff_base_seconds: float = 0.25,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._api_key = api_key.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._max_retries = max_retries
+        self._backoff_base = backoff_base_seconds
         self._transport = transport
+
+    def _retry_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            retry_after = response.headers.get("Retry-After", "").strip()
+            if retry_after.isdigit():
+                return min(float(retry_after), 10.0)
+        if self._backoff_base <= 0:
+            return 0.0
+        base = min(self._backoff_base * (2**attempt), 4.0)
+        return float(base + random.uniform(0, base * 0.25))
 
     @property
     def configured(self) -> bool:
@@ -69,6 +83,7 @@ class SarvamProvider:
                     )
                 except httpx.TimeoutException as exc:
                     if attempt < self._max_retries:
+                        await asyncio.sleep(self._retry_delay(attempt))
                         continue
                     raise ApiAppError(
                         code="PROVIDER_TIMEOUT",
@@ -78,6 +93,7 @@ class SarvamProvider:
                     ) from exc
                 except httpx.RequestError as exc:
                     if attempt < self._max_retries:
+                        await asyncio.sleep(self._retry_delay(attempt))
                         continue
                     raise ApiAppError(
                         code="PROVIDER_UNREACHABLE",
@@ -86,6 +102,7 @@ class SarvamProvider:
                         retryable=True,
                     ) from exc
                 if resp.status_code in (429, 502, 503, 504) and attempt < self._max_retries:
+                    await asyncio.sleep(self._retry_delay(attempt, resp))
                     continue
                 if resp.status_code >= 400:
                     raise ApiAppError(
@@ -140,10 +157,19 @@ class SarvamProvider:
             body["speaker"] = speaker
         payload = await self._post("/text-to-speech", json_body=body)
         audios = payload.get("audios") or []
+        if not audios:
+            raise ApiAppError(
+                code="PROVIDER_EMPTY_AUDIO",
+                message="Sarvam TTS returned no audio frames.",
+                status_code=502,
+                retryable=True,
+            )
         return {
-            "audioBase64": audios[0] if audios else "",
+            "audioBase64": audios[0],
             "mimeType": "audio/wav",
             "provider": BULBUL_MODEL,
+            "requestId": payload.get("request_id"),
+            "configured": True,
         }
 
     async def translate(
@@ -175,6 +201,8 @@ class SarvamProvider:
         *,
         system_prompt: str,
         untrusted_context: str | None = None,
+        temperature: float = 0.3,
+        max_tokens: int = 512,
     ) -> dict[str, Any]:
         messages: list[dict[str, str]] = [
             {
@@ -196,8 +224,26 @@ class SarvamProvider:
         messages.append({"role": "user", "content": user_message})
         payload = await self._post(
             "/v2/chat/completions",
-            json_body={"model": SARVAM_LLM_MODEL, "messages": messages, "temperature": 0.3},
+            json_body={
+                "model": SARVAM_LLM_MODEL,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
         )
         choices = payload.get("choices") or []
         reply = choices[0].get("message", {}).get("content", "") if choices else ""
-        return {"reply": reply, "model": SARVAM_LLM_MODEL, "source": "sarvam-105b"}
+        if not reply:
+            raise ApiAppError(
+                code="PROVIDER_EMPTY_COMPLETION",
+                message="Sarvam returned an empty completion.",
+                status_code=502,
+                retryable=True,
+            )
+        return {
+            "reply": reply,
+            "model": SARVAM_LLM_MODEL,
+            "source": "sarvam-105b",
+            "requestId": payload.get("request_id"),
+            "usage": payload.get("usage", {}),
+        }

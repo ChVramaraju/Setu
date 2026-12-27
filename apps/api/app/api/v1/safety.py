@@ -1,35 +1,52 @@
 import hashlib
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
 
 from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
+from app.core.errors import ApiAppError
 from app.core.rate_limit import rate_limiter
 from app.domain.safety import analyze_scam_heuristically
 from app.repositories.base import parse_uuid
 from app.repositories.data_gateway import DataGateway
-from app.schemas.contracts import ScamAnalysisRequest, ScamAnalysisResponse
+from app.schemas.contracts import (
+    ScamAnalysisRequest,
+    ScamAnalysisResponse,
+    ShareSafetyAnalysisRequest,
+)
 
 router = APIRouter(prefix="/safety", tags=["safety"])
 
+_SAFETY_HISTORY_COLS = (
+    "id,risk_category,explanation,indicators,safe_next_steps,analysis_source,created_at"
+)
+_SENSITIVE_DIGITS_RE = re.compile(r"\b\d{4,}\b")
 
-@router.post("/analyze", response_model=ScamAnalysisResponse)
+
+def _redact_excerpt(raw: str) -> str:
+    return _SENSITIVE_DIGITS_RE.sub("[REDACTED]", raw)[:240]
+
+
+@router.post("/analyze")
 async def analyze_safety_message(
     payload: ScamAnalysisRequest,
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
-) -> ScamAnalysisResponse:
+) -> dict[str, object]:
     rate_limiter.check(f"safety:{user.user_id}", limit=settings.rate_limit_ai_per_min)
-    result = analyze_scam_heuristically(payload)
+    result: ScamAnalysisResponse = analyze_scam_heuristically(payload)
+    persisted_id: str | None = None
 
-    # Persist minimized analysis metadata (SHA-256 hash + short excerpt only — never raw secrets).
+    # Persist minimized, digit-redacted metadata (SHA-256 hash — never raw OTP/PIN/card digits).
     raw_source = (payload.text or payload.url or payload.screenshot_file_name or "").strip()
     if raw_source and (settings.db_configured or settings.postgrest_configured):
         try:
             text_hash = hashlib.sha256(raw_source.encode("utf-8")).hexdigest()
+            safe_excerpt = _redact_excerpt(raw_source)
             gw = DataGateway(settings)
-            await gw.insert_row(
+            row = await gw.insert_row(
                 user,
                 "safety_analyses",
                 sql=(
@@ -42,7 +59,7 @@ async def analyze_safety_message(
                 sql_params=(
                     user.user_id,
                     text_hash,
-                    raw_source[:300],
+                    safe_excerpt,
                     payload.url,
                     payload.language,
                     result.risk_category,
@@ -54,7 +71,7 @@ async def analyze_safety_message(
                 rest_body={
                     "owner_user_id": user.user_id,
                     "submitted_text_hash": text_hash,
-                    "submitted_excerpt": raw_source[:300],
+                    "submitted_excerpt": safe_excerpt,
                     "submitted_url": payload.url,
                     "language": payload.language,
                     "risk_category": result.risk_category,
@@ -63,12 +80,18 @@ async def analyze_safety_message(
                     "safe_next_steps": result.safe_next_steps,
                     "analysis_source": result.analysis_source,
                 },
+                rest_select="id",
             )
+            if row.get("id"):
+                persisted_id = str(row["id"])
         except Exception:
             # Never block a user's safety check if persistence is transiently unavailable.
             pass
 
-    return result
+    data = result.model_dump(by_alias=True)
+    if persisted_id:
+        data["id"] = persisted_id
+    return data
 
 
 @router.get("/history")
@@ -86,24 +109,91 @@ async def list_safety_history(
             "WHERE owner_user_id = $1::uuid ORDER BY created_at DESC LIMIT 30"
         ),
         sql_params=(user.user_id,),
-        rest_params={"order": "created_at.desc", "limit": "30"},
+        rest_params={
+            "owner_user_id": f"eq.{user.user_id}",
+            "order": "created_at.desc",
+            "limit": "30",
+        },
+        rest_select=_SAFETY_HISTORY_COLS,
     )
     return {"items": items, "adapter": gw.active_mode}
+
+
+@router.delete("/analyses/{analysis_id}")
+async def delete_safety_analysis(
+    analysis_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    aid = str(parse_uuid(analysis_id, field_name="analysis_id"))
+    gw = DataGateway(settings)
+    deleted = await gw.delete_rows(
+        user,
+        "safety_analyses",
+        sql="DELETE FROM public.safety_analyses WHERE id = $1::uuid AND owner_user_id = $2::uuid",
+        sql_params=(aid, user.user_id),
+        rest_params={"id": f"eq.{aid}", "owner_user_id": f"eq.{user.user_id}"},
+    )
+    if not deleted:
+        raise ApiAppError(code="NOT_FOUND", message="Safety analysis not found.", status_code=404)
+    return {"deleted": True, "id": aid}
 
 
 @router.post("/analyses/{analysis_id}/share", status_code=201)
 async def share_safety_analysis(
     analysis_id: str,
-    family_id: str,
-    shared_with_user_id: str,
+    payload: ShareSafetyAnalysisRequest,
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
-    note: str | None = None,
 ) -> dict[str, object]:
+    rate_limiter.check(f"safety_share:{user.user_id}", limit=30)
     aid = str(parse_uuid(analysis_id, field_name="analysis_id"))
-    fid = str(parse_uuid(family_id, field_name="family_id"))
-    recipient_id = str(parse_uuid(shared_with_user_id, field_name="shared_with_user_id"))
+    fid = str(parse_uuid(payload.family_id, field_name="familyId"))
+    recipient_id = str(parse_uuid(payload.shared_with_user_id, field_name="sharedWithUserId"))
     gw = DataGateway(settings)
+
+    # Verify ownership of safety_analysis_id before sharing (defense-in-depth alongside RLS).
+    owned = await gw.select_rows(
+        user,
+        "safety_analyses",
+        sql=(
+            "SELECT id FROM public.safety_analyses "
+            "WHERE id = $1::uuid AND owner_user_id = $2::uuid"
+        ),
+        sql_params=(aid, user.user_id),
+        rest_params={"id": f"eq.{aid}", "owner_user_id": f"eq.{user.user_id}"},
+        rest_select="id",
+    )
+    if not owned:
+        raise ApiAppError(
+            code="NOT_FOUND",
+            message="Safety analysis not found or not owned by caller.",
+            status_code=404,
+        )
+
+    # Verify recipient is an active member of family_id eligible for safety alerts.
+    recipients = await gw.select_rows(
+        user,
+        "family_memberships",
+        sql=(
+            "SELECT id, can_receive_safety_alerts FROM public.family_memberships "
+            "WHERE family_id = $1::uuid AND user_id = $2::uuid AND status = 'active'"
+        ),
+        sql_params=(fid, recipient_id),
+        rest_params={
+            "family_id": f"eq.{fid}",
+            "user_id": f"eq.{recipient_id}",
+            "status": "eq.active",
+        },
+        rest_select="id,can_receive_safety_alerts",
+    )
+    if not recipients or not recipients[0].get("can_receive_safety_alerts"):
+        raise ApiAppError(
+            code="FORBIDDEN",
+            message="Recipient is not an active family member enabled for safety alerts.",
+            status_code=403,
+        )
+
     return await gw.insert_row(
         user,
         "trusted_contact_shares",
@@ -111,14 +201,15 @@ async def share_safety_analysis(
             "INSERT INTO public.trusted_contact_shares ("
             "safety_analysis_id, family_id, shared_by_user_id, shared_with_user_id, note) "
             "VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5) "
-            "RETURNING id, safety_analysis_id, shared_with_user_id, created_at"
+            "RETURNING id, safety_analysis_id, family_id, shared_with_user_id, created_at"
         ),
-        sql_params=(aid, fid, user.user_id, recipient_id, note),
+        sql_params=(aid, fid, user.user_id, recipient_id, payload.note),
         rest_body={
             "safety_analysis_id": aid,
             "family_id": fid,
             "shared_by_user_id": user.user_id,
             "shared_with_user_id": recipient_id,
-            **({"note": note} if note else {}),
+            **({"note": payload.note} if payload.note else {}),
         },
+        rest_select="id,safety_analysis_id,family_id,shared_with_user_id,created_at",
     )

@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Numeric,
     Text,
     Time,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -74,6 +76,13 @@ class UserPreference(Base):
 
 class ConsentRecord(Base, UuidPkMixin):
     __tablename__ = "consent_records"
+    __table_args__ = (
+        UniqueConstraint("user_id", "purpose", name="uq_consent_records_user_purpose"),
+        CheckConstraint(
+            "NOT (capability_locked AND granted)",
+            name="ck_consent_records_locked_not_granted",
+        ),
+    )
     user_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
     )
@@ -107,6 +116,9 @@ class Family(Base, UuidPkMixin, TimestampMixin):
 
 class FamilyMembership(Base, UuidPkMixin):
     __tablename__ = "family_memberships"
+    __table_args__ = (
+        UniqueConstraint("family_id", "user_id", name="uq_family_memberships_family_user"),
+    )
     family_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("families.id", ondelete="CASCADE"), nullable=False
     )
@@ -150,6 +162,19 @@ class FamilyMembership(Base, UuidPkMixin):
 
 class FamilyRelationship(Base, UuidPkMixin, CreatedAtMixin):
     __tablename__ = "family_relationships"
+    __table_args__ = (
+        UniqueConstraint(
+            "family_id",
+            "from_member_id",
+            "to_member_id",
+            "relation_type",
+            name="uq_family_relationships_tuple",
+        ),
+        CheckConstraint(
+            "from_member_id <> to_member_id",
+            name="ck_family_relationships_no_self",
+        ),
+    )
     family_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("families.id", ondelete="CASCADE"), nullable=False
     )
@@ -301,6 +326,15 @@ class Transcript(Base, UuidPkMixin, CreatedAtMixin):
 
 class TranslationVersion(Base, UuidPkMixin, CreatedAtMixin):
     __tablename__ = "translation_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_table",
+            "source_id",
+            "target_language",
+            "provider",
+            name="uq_translation_versions_source_target_provider",
+        ),
+    )
     source_table: Mapped[str] = mapped_column(Text, nullable=False)
     source_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     target_language: Mapped[str] = mapped_column(Text, nullable=False)
@@ -366,6 +400,12 @@ class FamilyEvent(Base, UuidPkMixin, TimestampMixin):
 
 class Reminder(Base, UuidPkMixin, TimestampMixin):
     __tablename__ = "reminders"
+    __table_args__ = (
+        CheckConstraint(
+            "channel IN ('in-app', 'push') OR NOT enabled",
+            name="ck_reminders_channel_enabled",
+        ),
+    )
     family_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("families.id", ondelete="CASCADE"), nullable=False
     )
@@ -433,6 +473,9 @@ class MemoryAsset(Base, UuidPkMixin, CreatedAtMixin):
 
 class Story(Base, UuidPkMixin, TimestampMixin):
     __tablename__ = "stories"
+    __table_args__ = (
+        CheckConstraint("consent_recorded = true", name="ck_stories_consent_required"),
+    )
     family_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("families.id", ondelete="CASCADE"), nullable=False
     )
@@ -455,6 +498,10 @@ class Story(Base, UuidPkMixin, TimestampMixin):
 
 class StoryScene(Base, UuidPkMixin, CreatedAtMixin):
     __tablename__ = "story_scenes"
+    __table_args__ = (
+        UniqueConstraint("story_id", "scene_order", name="uq_story_scenes_story_order"),
+        CheckConstraint("scene_order >= 0", name="ck_story_scenes_order_nonneg"),
+    )
     story_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("stories.id", ondelete="CASCADE"), nullable=False
     )
@@ -469,6 +516,9 @@ class StoryScene(Base, UuidPkMixin, CreatedAtMixin):
 
 class StoryProcessingJob(Base, UuidPkMixin, TimestampMixin):
     __tablename__ = "story_processing_jobs"
+    __table_args__ = (
+        UniqueConstraint("story_id", "step_key", name="uq_story_jobs_story_step"),
+    )
     story_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("stories.id", ondelete="CASCADE"), nullable=False
     )
@@ -506,6 +556,13 @@ class SafetyAnalysis(Base, UuidPkMixin, CreatedAtMixin):
 
 class TrustedContactShare(Base, UuidPkMixin, CreatedAtMixin):
     __tablename__ = "trusted_contact_shares"
+    __table_args__ = (
+        UniqueConstraint(
+            "safety_analysis_id",
+            "shared_with_user_id",
+            name="uq_trusted_shares_analysis_recipient",
+        ),
+    )
     safety_analysis_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("safety_analyses.id", ondelete="CASCADE"), nullable=False
     )

@@ -5,12 +5,14 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
 from app.core.db import db_pool
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
+from app.repositories.supabase_rest import close_shared_rest_client
 
 logger = get_logger("http")
 
@@ -23,6 +25,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await close_shared_rest_client()
         await db_pool.close()
 
 
@@ -80,11 +83,14 @@ async def liveness() -> dict[str, str]:
 
 
 @app.get("/health/ready", tags=["health"])
-async def readiness() -> dict[str, object]:
+async def readiness() -> JSONResponse:
     cfg = get_settings()
     db_ok = await db_pool.ping() if db_pool.is_connected else False
-    return {
-        "status": "ready" if (not cfg.db_configured or db_ok) else "degraded",
+    data_backend_ready = (cfg.db_configured and db_ok) or cfg.postgrest_configured
+    is_ready = data_backend_ready and (not cfg.db_configured or db_ok)
+    status_label = "ready" if is_ready else "degraded"
+    body = {
+        "status": status_label,
         "service": "setu-api",
         "databaseConfigured": cfg.db_configured,
         "databaseConnected": db_ok,
@@ -94,3 +100,4 @@ async def readiness() -> dict[str, object]:
         "sarvamConfigured": cfg.sarvam_configured,
         "storageSigningConfigured": cfg.storage_signing_configured,
     }
+    return JSONResponse(status_code=200 if status_label == "ready" else 503, content=body)

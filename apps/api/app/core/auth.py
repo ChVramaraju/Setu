@@ -1,3 +1,5 @@
+import asyncio
+import uuid
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -28,7 +30,7 @@ _jwks_clients: dict[str, PyJWKClient] = {}
 def _get_jwks_client(jwks_url: str) -> PyJWKClient:
     client = _jwks_clients.get(jwks_url)
     if client is None:
-        client = PyJWKClient(jwks_url, cache_keys=True, lifespan=300)
+        client = PyJWKClient(jwks_url, cache_keys=True, lifespan=300, timeout=5)
         _jwks_clients[jwks_url] = client
     return client
 
@@ -49,7 +51,7 @@ def decode_supabase_jwt(token: str, settings: Settings) -> AuthenticatedUser:
         payload = jwt.decode(
             token,
             signing_key.key,
-            algorithms=["RS256", "ES256"],
+            algorithms=["ES256", "RS256"],
             audience=settings.jwt_audience,
             issuer=settings.expected_issuer,
         )
@@ -76,13 +78,29 @@ def decode_supabase_jwt(token: str, settings: Settings) -> AuthenticatedUser:
             status_code=401,
             retryable=False,
         )
+    try:
+        normalized_sub = str(uuid.UUID(sub))
+    except ValueError as exc:
+        raise ApiAppError(
+            code="INVALID_TOKEN_CLAIMS",
+            message="Token subject claim is not a valid UUID.",
+            status_code=401,
+            retryable=False,
+        ) from exc
 
     role_claim = payload.get("role")
+    if role_claim != "authenticated":
+        raise ApiAppError(
+            code="FORBIDDEN_ROLE",
+            message="Token role is not permitted for user API endpoints.",
+            status_code=403,
+            retryable=False,
+        )
     email_claim = payload.get("email")
     return AuthenticatedUser(
-        user_id=sub,
+        user_id=normalized_sub,
         email=email_claim if isinstance(email_claim, str) else None,
-        role=role_claim if isinstance(role_claim, str) else "authenticated",
+        role="authenticated",
         raw_token=token,
     )
 
@@ -98,4 +116,5 @@ async def require_auth(
             status_code=401,
             retryable=False,
         )
-    return decode_supabase_jwt(credentials.credentials, settings)
+    # Run synchronous PyJWKClient fetch off the event loop so JWKS refresh cannot stall workers.
+    return await asyncio.to_thread(decode_supabase_jwt, credentials.credentials, settings)
