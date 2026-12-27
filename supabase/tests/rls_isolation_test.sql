@@ -131,6 +131,71 @@ BEGIN
   END;
   IF NOT v_check_failed THEN RAISE EXCEPTION 'FAIL: Child was allowed to create family invitation'; END IF;
 
+  -- Regression checks for migration 000004 security hardening
+  IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'try_parse_uuid') THEN
+    IF public.try_parse_uuid('------------------------------------') IS NOT NULL THEN
+      RAISE EXCEPTION 'FAIL: try_parse_uuid accepted 36 hyphens';
+    END IF;
+    IF public.try_parse_uuid('11111111-1111-4111-8111-111111111111') IS NULL THEN
+      RAISE EXCEPTION 'FAIL: try_parse_uuid rejected valid UUID';
+    END IF;
+
+    -- Back to Alice: create a safety analysis and ensure Bob cannot share it to himself (IDOR)
+    PERFORM set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+    INSERT INTO public.safety_analyses (id, owner_user_id, input_kind, risk_category, submitted_text_hash)
+    VALUES ('55555555-5555-4555-8555-555555555555', '11111111-1111-4111-8111-111111111111', 'message', 'high_risk', repeat('b', 64));
+
+    -- Alice cannot spoof sender_role='assistant' in messages
+    v_check_failed := false;
+    BEGIN
+      INSERT INTO public.messages (family_id, sender_user_id, sender_role, body)
+      VALUES (v_fam_a, '11111111-1111-4111-8111-111111111111', 'assistant', 'Fake AI message');
+    EXCEPTION WHEN insufficient_privilege OR check_violation THEN
+      v_check_failed := true;
+    END;
+    IF NOT v_check_failed THEN RAISE EXCEPTION 'FAIL: User spoofed assistant message role'; END IF;
+
+    -- Alice cannot reassign a family memory to a random non-member family_id
+    v_check_failed := false;
+    BEGIN
+      UPDATE public.memories
+      SET family_id = '99999999-9999-4999-8999-999999999999'
+      WHERE family_id = v_fam_a AND title = 'Shared Family Memory';
+    EXCEPTION WHEN insufficient_privilege OR foreign_key_violation THEN
+      v_check_failed := true;
+    END;
+    IF NOT v_check_failed THEN RAISE EXCEPTION 'FAIL: Cross-family memory reassignment allowed'; END IF;
+
+    -- Bob (non-owner, non-member) must NOT be able to share Alice's safety analysis to himself
+    PERFORM set_config('request.jwt.claims', '{"sub":"44444444-4444-4444-8444-444444444444","role":"authenticated"}', true);
+    v_check_failed := false;
+    BEGIN
+      INSERT INTO public.trusted_contact_shares (
+        safety_analysis_id, family_id, shared_by_user_id, shared_with_user_id
+      ) VALUES (
+        '55555555-5555-4555-8555-555555555555', v_fam_a,
+        '44444444-4444-4444-8444-444444444444', '44444444-4444-4444-8444-444444444444'
+      );
+    EXCEPTION WHEN insufficient_privilege OR check_violation THEN
+      v_check_failed := true;
+    END;
+    IF NOT v_check_failed THEN RAISE EXCEPTION 'FAIL: IDOR share of victim safety analysis succeeded'; END IF;
+
+    -- Atomic invitation acceptance RPC works for Bob with matching SHA-256 token_hash
+    PERFORM set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+    INSERT INTO public.family_invitations (
+      family_id, invited_by_user_id, recipient_name, recipient_email,
+      relationship_label, role, token_hash, expires_at
+    ) VALUES (
+      v_fam_a, '11111111-1111-4111-8111-111111111111', 'Bob Guest', 'bob.setu.test@example.invalid',
+      'Uncle', 'adult', repeat('c', 64), now() + interval '7 days'
+    );
+    PERFORM set_config('request.jwt.claims', '{"sub":"44444444-4444-4444-8444-444444444444","role":"authenticated"}', true);
+    PERFORM public.accept_family_invitation(repeat('c', 64));
+    SELECT count(*) INTO v_count FROM public.families WHERE id = v_fam_a;
+    IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL: accept_family_invitation did not add Bob to Family A'; END IF;
+  END IF;
+
   EXECUTE 'RESET ROLE';
 END $$;
 
