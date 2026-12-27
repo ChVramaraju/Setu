@@ -26,6 +26,10 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 _DOC_COLS = (
     "id,family_id,file_name,mime_type,size_bytes,category,visibility,status,created_at,updated_at"
 )
+
+
+def _as_list(val: object) -> list[object]:
+    return list(val) if isinstance(val, list) else []
 _EXT_COLS = (
     "document_id,summary,summary_language,detected_dates,detected_amounts,"
     "important_clauses,questions_for_professional,page_references,source,updated_at"
@@ -201,7 +205,64 @@ async def extract_document_local_preview(
     )
     if not docs:
         raise ApiAppError(code="NOT_FOUND", message="Document not found.", status_code=404)
-    return {"documentId": did, **extract_document_locally(payload.file_name, payload.text)}
+    extracted = extract_document_locally(payload.file_name, payload.text)
+    if settings.db_configured or settings.postgrest_configured:
+        try:
+            await gw.insert_row(
+                user,
+                "document_extraction_jobs",
+                sql=(
+                    "INSERT INTO public.document_extraction_jobs "
+                    "(document_id, owner_user_id, status, provider) "
+                    "VALUES ($1::uuid, $2::uuid, 'succeeded', 'local-extraction')"
+                ),
+                sql_params=(did, user.user_id),
+                rest_body={
+                    "document_id": did,
+                    "owner_user_id": user.user_id,
+                    "status": "succeeded",
+                    "provider": "local-extraction",
+                },
+                rest_select="id",
+            )
+            await gw.insert_row(
+                user,
+                "document_extractions",
+                sql=(
+                    "INSERT INTO public.document_extractions ("
+                    "document_id, summary, detected_dates, detected_amounts, "
+                    "important_clauses, questions_for_professional, page_references, source) "
+                    "VALUES ($1::uuid, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, "
+                    "$7::jsonb, 'local-extraction') "
+                    "ON CONFLICT (document_id) DO UPDATE SET summary = EXCLUDED.summary"
+                ),
+                sql_params=(
+                    did,
+                    str(extracted.get("summary", "")),
+                    _as_list(extracted.get("detectedDates")),
+                    _as_list(extracted.get("detectedAmounts")),
+                    _as_list(extracted.get("importantClauses")),
+                    _as_list(extracted.get("questionsForProfessional")),
+                    _as_list(extracted.get("pageReferences")),
+                ),
+                rest_body={
+                    "document_id": did,
+                    "summary": str(extracted.get("summary", "")),
+                    "detected_dates": _as_list(extracted.get("detectedDates")),
+                    "detected_amounts": _as_list(extracted.get("detectedAmounts")),
+                    "important_clauses": _as_list(extracted.get("importantClauses")),
+                    "questions_for_professional": _as_list(
+                        extracted.get("questionsForProfessional")
+                    ),
+                    "page_references": _as_list(extracted.get("pageReferences")),
+                    "source": "local-extraction",
+                },
+                rest_select="id",
+                on_conflict="document_id",
+            )
+        except Exception:
+            pass
+    return {"documentId": did, **extracted}
 
 
 @router.post("/{document_id}/ask")
@@ -236,10 +297,41 @@ async def ask_document_question(
         rest_select="summary,detected_dates,detected_amounts",
     )
     ext = extractions[0] if extractions else {}
-    return answer_document_question_locally(
+    ans = answer_document_question_locally(
         payload.question,
         file_name=str(docs[0].get("file_name", "document")),
         summary=str(ext.get("summary", "No text extraction stored yet.")),
         detected_dates=list(ext.get("detected_dates") or []),
         detected_amounts=list(ext.get("detected_amounts") or []),
     )
+    if settings.db_configured or settings.postgrest_configured:
+        try:
+            await gw.insert_row(
+                user,
+                "document_questions",
+                sql=(
+                    "INSERT INTO public.document_questions ("
+                    "document_id, asked_by_user_id, question, answer, evidence_pages, source) "
+                    "VALUES ($1::uuid, $2::uuid, $3, $4, $5::jsonb, $6)"
+                ),
+                sql_params=(
+                    did,
+                    user.user_id,
+                    payload.question,
+                    str(ans.get("answer", "")),
+                    _as_list(ans.get("evidencePages")),
+                    str(ans.get("source", "local-extraction")),
+                ),
+                rest_body={
+                    "document_id": did,
+                    "asked_by_user_id": user.user_id,
+                    "question": payload.question,
+                    "answer": str(ans.get("answer", "")),
+                    "evidence_pages": _as_list(ans.get("evidencePages")),
+                    "source": str(ans.get("source", "local-extraction")),
+                },
+                rest_select="id",
+            )
+        except Exception:
+            pass
+    return ans

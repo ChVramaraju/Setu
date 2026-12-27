@@ -18,6 +18,7 @@ from app.schemas.contracts import (
     VoiceSessionCreateRequest,
     VoiceSessionUpdateRequest,
 )
+from app.services.audit import record_provider_usage
 
 router = APIRouter(tags=["assistant"])
 
@@ -73,11 +74,26 @@ async def assistant_chat(
 
     sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
     orchestrator = AssistantOrchestrator(sarvam)
-    return await orchestrator.respond(
+    res = await orchestrator.respond(
         message=payload.message,
         language=payload.language,
         authorized_context=authorized_context,
     )
+    if settings.db_configured or settings.postgrest_configured:
+        gw = DataGateway(settings)
+        await record_provider_usage(
+            gw,
+            user,
+            provider=str(res.get("source", "local-orchestrator")),
+            model_name=str(res.get("model", "local")),
+            capability="llm",
+            status="succeeded",
+            family_id=payload.family_id,
+            input_units=len(payload.message),
+            output_units=len(str(res.get("reply", ""))),
+            request_id=str(res["requestId"]) if res.get("requestId") else None,
+        )
+    return res
 
 
 @router.post("/voice/sessions", status_code=201)
@@ -118,7 +134,7 @@ async def update_voice_session_state(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
     sid = str(parse_uuid(session_id, field_name="session_id"))
-    ended_iso = datetime.now(UTC).isoformat() if payload.state == "ended" else None
+    ended_iso = datetime.now(UTC).isoformat() if payload.state == "disconnected" else None
     rest_body: dict[str, object] = {"state": payload.state}
     if ended_iso is not None:
         rest_body["ended_at"] = ended_iso
@@ -129,7 +145,8 @@ async def update_voice_session_state(
         sql=(
             "UPDATE public.voice_sessions "
             "SET state = $3, "
-            "ended_at = CASE WHEN $3 = 'ended' THEN timezone('utc', now()) ELSE ended_at END "
+            "ended_at = CASE WHEN $3 = 'disconnected' "
+            "THEN timezone('utc', now()) ELSE ended_at END "
             "WHERE id = $1::uuid AND user_id = $2::uuid "
             "RETURNING id, state, started_at, ended_at"
         ),

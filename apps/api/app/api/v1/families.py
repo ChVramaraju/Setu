@@ -35,8 +35,8 @@ _INVITE_COLS = (
     "role,status,expires_at,created_at"
 )
 _MSG_COLS = (
-    "id,family_id,sender_user_id,sender_role,kind,original_language,"
-    "original_content,translated_content,created_at"
+    "id,conversation_id,family_id,sender_user_id,sender_role,kind,"
+    "original_language,original_content,translated_content,created_at"
 )
 _ADULT_ONLY_PERMISSIONS = (
     "can_manage_care_events",
@@ -465,18 +465,68 @@ async def post_family_message(
     rate_limiter.check(f"msg:{user.user_id}", limit=60)
     fid = str(parse_uuid(family_id, field_name="family_id"))
     gw = DataGateway(settings)
+
+    # Ensure a family_channel conversation exists (messages.conversation_id is NOT NULL).
+    existing = await gw.select_rows(
+        user,
+        "conversations",
+        sql=(
+            "SELECT id FROM public.conversations "
+            "WHERE family_id = $1::uuid AND kind = 'family_channel' "
+            "ORDER BY created_at ASC LIMIT 1"
+        ),
+        sql_params=(fid,),
+        rest_params={
+            "family_id": f"eq.{fid}",
+            "kind": "eq.family_channel",
+            "order": "created_at.asc",
+            "limit": "1",
+        },
+        rest_select="id",
+    )
+    if existing and existing[0].get("id"):
+        conversation_id = str(existing[0]["id"])
+    else:
+        created_conv = await gw.insert_row(
+            user,
+            "conversations",
+            sql=(
+                "INSERT INTO public.conversations "
+                "(family_id, owner_user_id, kind, title, visibility) "
+                "VALUES ($1::uuid, $2::uuid, 'family_channel', 'Family Channel', 'family') "
+                "RETURNING id"
+            ),
+            sql_params=(fid, user.user_id),
+            rest_body={
+                "family_id": fid,
+                "owner_user_id": user.user_id,
+                "kind": "family_channel",
+                "title": "Family Channel",
+                "visibility": "family",
+            },
+            rest_select="id",
+        )
+        conversation_id = str(created_conv.get("id", ""))
+    if not conversation_id:
+        raise ApiAppError(
+            code="CONVERSATION_CREATE_FAILED",
+            message="Could not initialize family message channel.",
+            status_code=500,
+        )
+
     return await gw.insert_row(
         user,
         "messages",
         sql=(
             "INSERT INTO public.messages ("
-            "family_id, sender_user_id, sender_role, kind, original_language, "
+            "conversation_id, family_id, sender_user_id, sender_role, kind, original_language, "
             "original_content, translated_content) "
-            "VALUES ($1::uuid, $2::uuid, 'member', $3, $4, $5, $6) "
-            "RETURNING id, family_id, sender_user_id, sender_role, kind, original_language, "
-            "original_content, translated_content, created_at"
+            "VALUES ($1::uuid, $2::uuid, $3::uuid, 'user', $4, $5, $6, $7) "
+            "RETURNING id, conversation_id, family_id, sender_user_id, sender_role, kind, "
+            "original_language, original_content, translated_content, created_at"
         ),
         sql_params=(
+            conversation_id,
             fid,
             user.user_id,
             payload.kind,
@@ -485,9 +535,10 @@ async def post_family_message(
             payload.translated_content,
         ),
         rest_body={
+            "conversation_id": conversation_id,
             "family_id": fid,
             "sender_user_id": user.user_id,
-            "sender_role": "member",
+            "sender_role": "user",
             "kind": payload.kind,
             "original_language": payload.original_language,
             "original_content": payload.original_content,

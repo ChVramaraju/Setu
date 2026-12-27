@@ -204,7 +204,16 @@ class VoiceSessionCreateRequest(CamelModel):
 
 
 class VoiceSessionUpdateRequest(CamelModel):
-    state: Literal["idle", "listening", "thinking", "speaking", "muted", "ended"]
+    state: Literal[
+        "idle",
+        "listening",
+        "processing",
+        "speaking",
+        "paused",
+        "interrupted",
+        "error",
+        "disconnected",
+    ]
 
 
 class AssistantTtsRequest(CamelModel):
@@ -249,7 +258,7 @@ class AcceptInvitationRequest(CamelModel):
 
 
 class CreateMessageRequest(CamelModel):
-    kind: Literal["text", "voice", "announcement", "checkin"] = "text"
+    kind: Literal["text", "voice", "announcement"] = "text"
     original_language: SupportedLocale = Field(default="en-IN", alias="originalLanguage")
     original_content: str = Field(min_length=1, max_length=8000, alias="originalContent")
     translated_content: str | None = Field(default=None, max_length=8000, alias="translatedContent")
@@ -271,21 +280,21 @@ class CommitmentStatusUpdateRequest(CamelModel):
 
 
 class CreateEventRequest(CamelModel):
-    title: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=240)
     event_date: str = Field(min_length=10, max_length=32, alias="eventDate")
     date_label: str = Field(default="Upcoming", max_length=80, alias="dateLabel")
-    category: Literal["birthday", "appointment", "visit", "milestone", "festival", "celebration"]
+    category: Literal[
+        "birthday", "anniversary", "appointment", "gathering", "reminder", "celebration"
+    ]
     visibility: Visibility = "family"
     notes: str | None = Field(default=None, max_length=1000)
 
 
 class CreateReminderRequest(CamelModel):
-    title: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=240)
     schedule_label: str = Field(default="Once", max_length=80, alias="scheduleLabel")
     channel: Literal["in-app", "push"] = "in-app"
-    category: Literal["medication", "appointment", "bill", "birthday", "routine", "promise"] = (
-        "routine"
-    )
+    category: Literal["medication", "appointment", "birthday", "bill", "general"] = "general"
     enabled: bool = True
     next_trigger_at: datetime | None = Field(default=None, alias="nextTriggerAt")
 
@@ -320,3 +329,75 @@ class DocumentExtractLocalRequest(CamelModel):
 
 class DocumentQuestionRequest(CamelModel):
     question: str = Field(min_length=1, max_length=1000)
+
+
+class CreateRelationshipRequest(CamelModel):
+    from_member_id: str = Field(alias="fromMemberId")
+    to_member_id: str = Field(alias="toMemberId")
+    relation_type: str = Field(min_length=1, max_length=64, alias="relationType")
+
+
+class CreateConversationRequest(CamelModel):
+    family_id: str | None = Field(default=None, alias="familyId")
+    kind: Literal["family_channel", "direct", "assistant_thread"] = "assistant_thread"
+    title: str | None = Field(default=None, max_length=160)
+    visibility: Visibility = "private"
+
+
+class AddConversationMemberRequest(CamelModel):
+    user_id: str = Field(alias="userId")
+
+
+class CreateVoiceAssetRequest(CamelModel):
+    family_id: str | None = Field(default=None, alias="familyId")
+    mime_type: str = Field(min_length=3, max_length=100, alias="mimeType")
+    size_bytes: int = Field(gt=0, le=26_214_400, alias="sizeBytes")
+    duration_ms: int | None = Field(default=None, ge=0, alias="durationMs")
+    file_name: str = Field(default="voice.webm", min_length=1, max_length=255, alias="fileName")
+    consent_confirmed: Literal[True] = Field(alias="consentConfirmed")
+
+
+class CreateTranscriptRequest(CamelModel):
+    provider: str = Field(min_length=1, max_length=80)
+    model_version: str | None = Field(default=None, max_length=80, alias="modelVersion")
+    detected_language: SupportedLocale = Field(alias="detectedLanguage")
+    text: str = Field(min_length=1, max_length=20_000)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CreateTranslationVersionRequest(CamelModel):
+    source_table: Literal["messages", "memories", "stories", "documents"] = Field(
+        alias="sourceTable"
+    )
+    source_id: str = Field(alias="sourceId")
+    target_language: SupportedLocale = Field(alias="targetLanguage")
+    translated_text: str = Field(min_length=1, max_length=20_000, alias="translatedText")
+    provider: str = Field(default="mayura:v1", min_length=1, max_length=80)
+    model_version: str | None = Field(default=None, max_length=80, alias="modelVersion")
+
+
+class CreateMemoryAssetRequest(CamelModel):
+    asset_kind: Literal["image", "audio", "document"] = Field(alias="assetKind")
+    file_name: str = Field(min_length=1, max_length=255, alias="fileName")
+    mime_type: str = Field(min_length=3, max_length=100, alias="mimeType")
+    size_bytes: int = Field(gt=0, le=26_214_400, alias="sizeBytes")
+
+
+class CreateStorySceneRequest(CamelModel):
+    scene_order: int = Field(ge=0, alias="sceneOrder")
+    title: str = Field(min_length=1, max_length=200)
+    caption: str = Field(min_length=1, max_length=2000)
+    ai_labelled: bool = Field(default=True, alias="aiLabelled")
+
+
+class UpdateStorySceneRequest(CamelModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    caption: str | None = Field(default=None, min_length=1, max_length=2000)
+    approved: bool | None = None
+
+
+class CreateCommitmentEventNoteRequest(CamelModel):
+    event_type: Literal[
+        "created", "updated", "rescheduled", "completed", "cancelled", "reopened"
+    ] = Field(alias="eventType")
+    note: str | None = Field(default=None, max_length=500)

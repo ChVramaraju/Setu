@@ -274,11 +274,37 @@ async def create_story(
         },
         rest_select=_STORY_COLS,
     )
-    row["steps"] = initial_story_steps(
+    steps = initial_story_steps(
         has_audio=False,
         has_transcript=bool(payload.original_transcript.strip()),
         has_translation=bool(payload.english_translation and payload.english_translation.strip()),
     )
+    story_id = str(row.get("id", ""))
+    if story_id and (settings.db_configured or settings.postgrest_configured):
+        for step in steps:
+            try:
+                await gw.insert_row(
+                    user,
+                    "story_processing_jobs",
+                    sql=(
+                        "INSERT INTO public.story_processing_jobs "
+                        "(story_id, family_id, step_key, status) "
+                        "VALUES ($1::uuid, $2::uuid, $3, $4) "
+                        "ON CONFLICT (story_id, step_key) DO NOTHING"
+                    ),
+                    sql_params=(story_id, fid, str(step["step_key"]), str(step["status"])),
+                    rest_body={
+                        "story_id": story_id,
+                        "family_id": fid,
+                        "step_key": str(step["step_key"]),
+                        "status": str(step["status"]),
+                    },
+                    rest_select="id",
+                    on_conflict="story_id,step_key",
+                )
+            except Exception:
+                break
+    row["steps"] = steps
     return row
 
 

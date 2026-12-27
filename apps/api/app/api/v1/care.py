@@ -111,6 +111,27 @@ async def create_commitment(
         rest_select=_COMMITMENT_COLS,
         on_conflict="idempotency_key" if payload.idempotency_key else None,
     )
+    if row.get("id"):
+        try:
+            await gw.insert_row(
+                user,
+                "commitment_events",
+                sql=(
+                    "INSERT INTO public.commitment_events "
+                    "(commitment_id, actor_user_id, event_type, note) "
+                    "VALUES ($1::uuid, $2::uuid, 'created', $3)"
+                ),
+                sql_params=(str(row["id"]), user.user_id, payload.title[:200]),
+                rest_body={
+                    "commitment_id": str(row["id"]),
+                    "actor_user_id": user.user_id,
+                    "event_type": "created",
+                    "note": payload.title[:200],
+                },
+                rest_select="id",
+            )
+        except Exception:
+            pass
     return row
 
 
@@ -236,6 +257,32 @@ async def update_commitment_status(
             message="Commitment not found or unauthorized.",
             status_code=404,
         )
+    ev_type = (
+        "reopened"
+        if (current_status in ("completed", "cancelled") and payload.status == "pending")
+        else payload.status
+    )
+    if ev_type in ("created", "updated", "rescheduled", "completed", "cancelled", "reopened"):
+        try:
+            await gw.insert_row(
+                user,
+                "commitment_events",
+                sql=(
+                    "INSERT INTO public.commitment_events "
+                    "(commitment_id, actor_user_id, event_type, note) "
+                    "VALUES ($1::uuid, $2::uuid, $3, $4)"
+                ),
+                sql_params=(cid, user.user_id, ev_type, f"{current_status} -> {payload.status}"),
+                rest_body={
+                    "commitment_id": cid,
+                    "actor_user_id": user.user_id,
+                    "event_type": ev_type,
+                    "note": f"{current_status} -> {payload.status}",
+                },
+                rest_select="id",
+            )
+        except Exception:
+            pass
     return updated
 
 
