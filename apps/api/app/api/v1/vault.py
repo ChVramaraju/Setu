@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiAppError
+from app.core.logging import get_logger
 from app.domain.storyworld import initial_story_steps
 from app.repositories.base import clamp_limit, parse_uuid
 from app.repositories.data_gateway import DataGateway
@@ -16,6 +17,7 @@ from app.schemas.contracts import (
 )
 
 router = APIRouter(tags=["vault"])
+logger = get_logger("vault")
 
 _MEMORY_COLS = (
     "id,family_id,title,category,creator_name,original_language,original_text,"
@@ -300,9 +302,18 @@ async def create_story(
                         "status": str(step["status"]),
                     },
                     rest_select="id",
-                    on_conflict="story_id,step_key",
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "story_processing_jobs insert skipped",
+                    extra={
+                        "context": {
+                            "storyId": story_id,
+                            "stepKey": str(step["step_key"]),
+                            "errorType": type(exc).__name__,
+                        }
+                    },
+                )
                 break
     row["steps"] = steps
     return row
