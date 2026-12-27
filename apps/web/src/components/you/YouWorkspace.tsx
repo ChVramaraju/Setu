@@ -23,6 +23,7 @@ import { ConfirmDialog } from "@/components/portal/ui/ConfirmDialog";
 import { IntegrationBadge } from "@/components/portal/ui/States";
 import { SETU_LOCALES } from "@/lib/portal/languages";
 import type { ConsentPreferences } from "@/lib/portal/types";
+import { remoteUpdateConsent } from "@/services/portal-sync";
 import { usePortalStore } from "@/stores/portal-store";
 
 type SettingsTab = "account" | "privacy" | "accessibility";
@@ -44,6 +45,7 @@ export function YouWorkspace() {
   const stories = usePortalStore((s) => s.stories);
   const documents = usePortalStore((s) => s.documents);
   const settings = usePortalStore((s) => s.settings);
+  const remoteSyncActive = usePortalStore((s) => s.remoteSyncActive);
   const updateSettings = usePortalStore((s) => s.updateSettings);
   const exportSnapshotJson = usePortalStore((s) => s.exportSnapshotJson);
   const restoreDemoData = usePortalStore((s) => s.restoreDemoData);
@@ -64,15 +66,26 @@ export function YouWorkspace() {
   };
 
   const toggleConsent = (key: "voice_processing" | "ai_assisted_features" | "family_info_sharing" | "notifications") => {
+    const nextValue = !consents[key];
     updateSettings({
       consents: {
         ...consents,
-        [key]: !consents[key],
+        [key]: nextValue,
         whatsapp_notifications: false,
         voice_calling: false,
       },
     });
-    showToast("Consent preference saved locally.");
+    if (remoteSyncActive) {
+      void remoteUpdateConsent(key, nextValue).then((res) => {
+        if (!res.ok) {
+          showToast(res.error?.message || "Could not update consent record.", "caution");
+          return;
+        }
+        showToast("Consent preference saved to Supabase.");
+      });
+    } else {
+      showToast("Consent preference saved locally.");
+    }
   };
 
   const handleExport = () => {
@@ -256,7 +269,16 @@ export function YouWorkspace() {
               <h2 className="font-[family-name:var(--font-display)] text-xl font-medium text-[#F3E7D4]">
                 Explicit Consent Purposes
               </h2>
-              <IntegrationBadge label="Synced via backend later" tone="backend" />
+              <IntegrationBadge
+                label={
+                  demoMode
+                    ? "Demo only"
+                    : remoteSyncActive
+                      ? "Synced with Supabase"
+                      : "Local preview"
+                }
+                tone={demoMode ? "demo" : remoteSyncActive ? "local" : "backend"}
+              />
             </div>
             <div className="space-y-3 text-sm">
               {[

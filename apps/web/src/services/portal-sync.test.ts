@@ -99,7 +99,20 @@ describe("portal-sync real BFF hydration & honest error handling", () => {
         ],
       },
       "/api/v1/families/fam-1/events": { items: [] },
-      "/api/v1/families/fam-1/messages": { items: [] },
+      "/api/v1/families/fam-1/messages": {
+        items: [
+          {
+            id: "msg-1",
+            family_id: "fam-1",
+            sender_user_id: "u1",
+            sender_role: "user",
+            kind: "text",
+            original_language: "en-IN",
+            original_content: "Namaste!",
+            created_at: "2026-12-27T00:00:00Z",
+          },
+        ],
+      },
       "/api/v1/families/fam-1/memories": { items: [] },
       "/api/v1/families/fam-1/stories": { items: [] },
     };
@@ -118,6 +131,7 @@ describe("portal-sync real BFF hydration & honest error handling", () => {
     expect(res.ok).toBe(true);
     expect(res.snapshot?.family?.id).toBe("fam-1");
     expect(res.snapshot?.members?.[0]?.isCurrentUser).toBe(true);
+    expect(res.snapshot?.messages?.[0]?.senderName).toBe("Vramaraju");
     expect(res.snapshot?.commitments?.[0]?.title).toBe("Call Ammamma");
     expect(res.snapshot?.scamChecks?.[0]?.riskLevel).toBe("high");
     expect(res.snapshot?.notifications?.[0]?.read).toBe(false);

@@ -446,7 +446,7 @@ export interface PortalStoreState extends PortalSnapshot {
   mode: PortalStorageMode;
   remoteSyncActive: boolean;
   remoteSyncError: string | null;
-  hydrate: (initialDisplayName?: string, mode?: PortalStorageMode) => void;
+  hydrate: (initialDisplayName?: string, mode?: PortalStorageMode, authenticated?: boolean) => void;
   setRemoteSyncStatus: (active: boolean, error?: string | null) => void;
   loadSampleFamilyPreview: () => void;
   restoreDemoData: () => void;
@@ -638,9 +638,11 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
 
   setRemoteSyncStatus: (active, error = null) => set({ remoteSyncActive: active, remoteSyncError: error }),
 
-  hydrate: (initialDisplayName, requestedMode = "production") => {
+  hydrate: (initialDisplayName, requestedMode = "production", authenticated = false) => {
     if (get().hydrated && get().mode === requestedMode) return;
-    const saved = readPersistedSnapshot(requestedMode);
+    // Never load stale localStorage preview data for an authenticated production session.
+    const skipLocal = requestedMode === "production" && authenticated;
+    const saved = skipLocal ? null : readPersistedSnapshot(requestedMode);
     const base =
       saved ??
       (requestedMode === "demo" ? createRajuDemoSnapshot() : createEmptySnapshot());

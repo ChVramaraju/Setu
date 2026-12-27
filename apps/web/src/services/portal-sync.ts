@@ -158,13 +158,18 @@ function mapEvent(row: Row): FamilyEvent {
   };
 }
 
-function mapMessage(row: Row): FamilyMessage {
+function mapMessage(row: Row, userNames: Map<string, string>): FamilyMessage {
   const kindRaw = str(row.kind, "text");
+  const senderId = optStr(row.sender_user_id) ?? "member";
+  const resolvedName =
+    str(row.sender_role) === "assistant"
+      ? "Setu"
+      : userNames.get(senderId) ?? "Family Member";
   return {
     id: str(row.id),
     familyId: str(row.family_id),
-    senderId: optStr(row.sender_user_id) ?? "member",
-    senderName: str(row.sender_role) === "assistant" ? "Setu" : "Family Member",
+    senderId,
+    senderName: resolvedName,
     kind: kindRaw === "voice" || kindRaw === "announcement" ? kindRaw : "text",
     originalLanguage: str(row.original_language, "en-IN") as SupportedLocale,
     content: str(row.original_content),
@@ -211,13 +216,13 @@ function mapStory(row: Row): StoryProject {
       { key: "audio_received", label: "Audio received", status: "awaiting_backend" },
       {
         key: "speech_transcription",
-        label: "Speech transcription (Saaras)",
-        status: transcript ? "completed" : "awaiting_backend",
+        label: "Text transcript saved (Saaras STT awaiting key)",
+        status: transcript ? "pending" : "awaiting_backend",
       },
       {
         key: "language_translation",
-        label: "Language translation (Mayura)",
-        status: translation ? "completed" : "awaiting_backend",
+        label: "Translation (Mayura awaiting key)",
+        status: translation ? "pending" : "awaiting_backend",
       },
       { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
       { key: "scene_generation", label: "Scene generation", status: "awaiting_backend" },
@@ -412,13 +417,20 @@ export async function fetchProductionPortalSnapshot(
     setuApiRequest<{ items?: Row[] }>(`/api/v1/families/${fid}/stories`),
   ]);
 
-  baseSnapshot.members = (membersRes.data?.items ?? [])
-    .filter((r) => str(r.status, "active") !== "revoked")
-    .map((r) => mapMember(r, currentUserId));
+  const activeMembersRaw = (membersRes.data?.items ?? []).filter(
+    (r) => str(r.status, "active") !== "revoked",
+  );
+  const userNames = new Map<string, string>();
+  for (const r of activeMembersRaw) {
+    const uid = optStr(r.user_id);
+    const name = optStr(r.display_name);
+    if (uid && name) userNames.set(uid, name);
+  }
+  baseSnapshot.members = activeMembersRaw.map((r) => mapMember(r, currentUserId));
   baseSnapshot.invitations = (invitesRes.data?.items ?? []).map(mapInvitation);
   baseSnapshot.commitments = (commitmentsRes.data?.items ?? []).map(mapCommitment);
   baseSnapshot.events = (eventsRes.data?.items ?? []).map(mapEvent);
-  baseSnapshot.messages = (messagesRes.data?.items ?? []).map(mapMessage);
+  baseSnapshot.messages = (messagesRes.data?.items ?? []).map((r) => mapMessage(r, userNames));
   baseSnapshot.memories = (memoriesRes.data?.items ?? []).map(mapMemory);
   baseSnapshot.stories = (storiesRes.data?.items ?? []).map(mapStory);
 
@@ -651,4 +663,11 @@ export async function remoteCreateTrustedContact(payload: {
 
 export async function remoteDeleteTrustedContact(id: string) {
   return setuApiRequest<Row>(`/api/v1/me/trusted-contacts/${id}`, { method: "DELETE" });
+}
+
+export async function remoteUpdateConsent(purpose: string, granted: boolean) {
+  return setuApiRequest<Row>(`/api/v1/me/consents/${purpose}`, {
+    method: "PATCH",
+    body: { granted },
+  });
 }

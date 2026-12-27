@@ -72,8 +72,9 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
     hydrate(
       demoMode ? "Arjun" : auth.user?.fullName?.split(" ")[0],
       demoMode ? "demo" : "production",
+      !demoMode && auth.authenticated,
     );
-  }, [hydrate, demoMode, auth.user?.fullName]);
+  }, [hydrate, demoMode, auth.user?.fullName, auth.authenticated]);
 
   useEffect(() => {
     if (demoMode || !auth.authenticated) return;
