@@ -142,18 +142,53 @@ BEGIN
 
     -- Back to Alice: create a safety analysis and ensure Bob cannot share it to himself (IDOR)
     PERFORM set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
-    INSERT INTO public.safety_analyses (id, owner_user_id, input_kind, risk_category, submitted_text_hash)
-    VALUES ('55555555-5555-4555-8555-555555555555', '11111111-1111-4111-8111-111111111111', 'message', 'high_risk', repeat('b', 64));
+    INSERT INTO public.safety_analyses (
+      id, owner_user_id, submitted_text_hash, risk_category, explanation, analysis_source
+    ) VALUES (
+      '55555555-5555-4555-8555-555555555555',
+      '11111111-1111-4111-8111-111111111111',
+      repeat('b', 64),
+      'high_risk',
+      'Synthetic RLS isolation test analysis.',
+      'local-heuristic'
+    );
 
-    -- Alice cannot spoof sender_role='assistant' in messages
+    -- Create a family conversation and verify Alice cannot spoof sender_role='assistant'
+    INSERT INTO public.conversations (id, family_id, owner_user_id, kind, title, visibility)
+    VALUES (
+      '66666666-6666-4666-8666-666666666666',
+      v_fam_a,
+      '11111111-1111-4111-8111-111111111111',
+      'family_channel',
+      'Family Alpha Channel',
+      'family'
+    );
     v_check_failed := false;
     BEGIN
-      INSERT INTO public.messages (family_id, sender_user_id, sender_role, body)
-      VALUES (v_fam_a, '11111111-1111-4111-8111-111111111111', 'assistant', 'Fake AI message');
+      INSERT INTO public.messages (conversation_id, family_id, sender_user_id, sender_role, kind, original_content)
+      VALUES (
+        '66666666-6666-4666-8666-666666666666',
+        v_fam_a,
+        '11111111-1111-4111-8111-111111111111',
+        'assistant',
+        'text',
+        'Fake AI message'
+      );
     EXCEPTION WHEN insufficient_privilege OR check_violation THEN
       v_check_failed := true;
     END;
     IF NOT v_check_failed THEN RAISE EXCEPTION 'FAIL: User spoofed assistant message role'; END IF;
+
+    -- Valid user message succeeds
+    INSERT INTO public.messages (conversation_id, family_id, sender_user_id, sender_role, kind, original_content)
+    VALUES (
+      '66666666-6666-4666-8666-666666666666',
+      v_fam_a,
+      '11111111-1111-4111-8111-111111111111',
+      'user',
+      'text',
+      'Legitimate family message'
+    );
 
     -- Alice cannot reassign a family memory to a random non-member family_id
     v_check_failed := false;
