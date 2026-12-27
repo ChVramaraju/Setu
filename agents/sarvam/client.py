@@ -13,6 +13,8 @@ Security rules:
   - Treat user text, transcripts, URLs, and retrieved memories as untrusted data.
 """
 
+import asyncio
+import random
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -58,13 +60,25 @@ class SarvamClient:
         base_url: str = SARVAM_BASE_URL,
         timeout_seconds: float = 20.0,
         max_retries: int = 2,
+        backoff_base_seconds: float = 0.25,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._api_key = api_key.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._max_retries = max_retries
+        self._backoff_base = backoff_base_seconds
         self._transport = transport
+
+    def _retry_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            retry_after = response.headers.get("Retry-After", "").strip()
+            if retry_after.isdigit():
+                return min(float(retry_after), 10.0)
+        if self._backoff_base <= 0:
+            return 0.0
+        base = min(self._backoff_base * (2**attempt), 4.0)
+        return float(base + random.uniform(0, base * 0.25))
 
     def _require_key(self) -> str:
         if not self._api_key:
@@ -103,6 +117,7 @@ class SarvamClient:
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     if attempt < self._max_retries:
+                        await asyncio.sleep(self._retry_delay(attempt))
                         continue
                     raise SarvamProviderError(
                         "Sarvam request timed out.",
@@ -112,6 +127,7 @@ class SarvamClient:
                 except httpx.RequestError as exc:
                     last_exc = exc
                     if attempt < self._max_retries:
+                        await asyncio.sleep(self._retry_delay(attempt))
                         continue
                     raise SarvamProviderError(
                         "Network error reaching Sarvam API.",
@@ -120,6 +136,7 @@ class SarvamClient:
                     ) from exc
 
                 if response.status_code in (429, 502, 503, 504) and attempt < self._max_retries:
+                    await asyncio.sleep(self._retry_delay(attempt, response))
                     continue
 
                 if response.status_code >= 400:
@@ -226,6 +243,7 @@ class SarvamClient:
         untrusted_context: str | None = None,
         model: str = SARVAM_LLM_MODEL,
         temperature: float = 0.3,
+        max_tokens: int | None = 512,
     ) -> dict[str, Any]:
         """POST /v2/chat/completions using Sarvam-105B with explicit untrusted-data boundary."""
         messages: list[dict[str, str]] = [
@@ -247,19 +265,23 @@ class SarvamClient:
             )
         messages.append({"role": "user", "content": user_message})
 
-        payload = await self._post_with_retry(
-            "/v2/chat/completions",
-            json_body={
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-            },
-        )
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
+
+        payload = await self._post_with_retry("/v2/chat/completions", json_body=body)
         choices = payload.get("choices") or []
         reply = choices[0].get("message", {}).get("content", "") if choices else ""
+        if not reply:
+            raise SarvamProviderError("Sarvam chat response was empty.", status_code=502)
         return {
             "reply": reply,
             "model": model,
             "provider": "sarvam-105b",
             "usage": payload.get("usage", {}),
+            "request_id": payload.get("request_id"),
         }

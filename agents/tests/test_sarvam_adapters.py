@@ -123,3 +123,38 @@ def test_retry_on_503_then_success_and_sanitized_failure() -> None:
         )
     assert "super-secret" not in str(exc_info.value)
     assert "401" in str(exc_info.value)
+
+
+def test_retry_after_header_and_max_tokens_and_empty_audio() -> None:
+    calls = {"n": 0}
+
+    def handler_429(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "rate"})
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["max_tokens"] == 256
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Grounded reply."}}], "request_id": "llm-1"},
+        )
+
+    client = SarvamClient(
+        "test-key-only",
+        max_retries=1,
+        backoff_base_seconds=0.0,
+        transport=httpx.MockTransport(handler_429),
+    )
+    res = asyncio.run(
+        client.chat_sarvam_105b("Hello", system_prompt="Setu", max_tokens=256)
+    )
+    assert calls["n"] == 2
+    assert res["request_id"] == "llm-1"
+    assert client._retry_delay(0, httpx.Response(429, headers={"Retry-After": "2"})) == 2.0
+
+    def empty_tts(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"audios": []})
+
+    tts_client = SarvamClient("test-key-only", transport=httpx.MockTransport(empty_tts))
+    with pytest.raises(SarvamProviderError, match="no audio"):
+        asyncio.run(tts_client.synthesize_bulbul("Hello", language_code="en-IN"))
