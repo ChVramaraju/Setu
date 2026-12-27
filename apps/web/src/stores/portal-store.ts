@@ -7,6 +7,31 @@ import {
   extractDocumentInsights,
 } from "@/lib/portal/heuristics";
 import { createRajuDemoSnapshot } from "@/lib/portal/demo-data";
+import {
+  remoteAnalyzeSafety,
+  remoteApproveStoryboard,
+  remoteCreateCommitment,
+  remoteCreateEvent,
+  remoteCreateFamily,
+  remoteCreateInvitation,
+  remoteCreateMemory,
+  remoteCreateMessage,
+  remoteCreateStory,
+  remoteCreateTrustedContact,
+  remoteDeleteCommitment,
+  remoteDeleteDocument,
+  remoteDeleteEvent,
+  remoteDeleteMemory,
+  remoteDeleteSafety,
+  remoteDeleteStory,
+  remoteDeleteTrustedContact,
+  remoteMarkAllNotificationsRead,
+  remoteMarkNotificationRead,
+  remoteRevokeInvitation,
+  remoteToggleMemoryFavorite,
+  remoteUpdateCommitmentStatus,
+  remoteUpdateProfile,
+} from "@/services/portal-sync";
 import type {
   CareNoteEntry,
   CommitmentItem,
@@ -419,7 +444,10 @@ function persistSnapshot(snapshot: PortalSnapshot, mode: PortalStorageMode): voi
 export interface PortalStoreState extends PortalSnapshot {
   hydrated: boolean;
   mode: PortalStorageMode;
+  remoteSyncActive: boolean;
+  remoteSyncError: string | null;
   hydrate: (initialDisplayName?: string, mode?: PortalStorageMode) => void;
+  setRemoteSyncStatus: (active: boolean, error?: string | null) => void;
   loadSampleFamilyPreview: () => void;
   restoreDemoData: () => void;
   resetWorkspace: () => void;
@@ -575,19 +603,40 @@ function commit<K extends keyof PortalSnapshot>(
   get: () => PortalStoreState,
   patch: Pick<PortalSnapshot, K> | Partial<PortalSnapshot>,
 ): void {
-  const mode = get().mode;
+  const state = get();
+  const mode = state.mode;
   const next: PortalSnapshot = {
-    ...extractSnapshot(get()),
+    ...extractSnapshot(state),
     ...patch,
   };
-  persistSnapshot(next, mode);
+  // Never mirror authenticated production customer records into browser localStorage.
+  if (!state.remoteSyncActive || mode === "demo") {
+    persistSnapshot(next, mode);
+  }
   set(patch as Partial<PortalStoreState>);
+}
+
+function handleRemoteResult(
+  set: (partial: Partial<PortalStoreState>) => void,
+  res: { ok: boolean; error: { message: string } | null },
+  onOk?: () => void,
+): void {
+  if (!res.ok) {
+    set({ remoteSyncError: res.error?.message || "Failed to save change to backend API." });
+    return;
+  }
+  set({ remoteSyncError: null });
+  onOk?.();
 }
 
 export const usePortalStore = create<PortalStoreState>((set, get) => ({
   ...createEmptySnapshot(),
   hydrated: false,
   mode: "production",
+  remoteSyncActive: false,
+  remoteSyncError: null,
+
+  setRemoteSyncStatus: (active, error = null) => set({ remoteSyncActive: active, remoteSyncError: error }),
 
   hydrate: (initialDisplayName, requestedMode = "production") => {
     if (get().hydrated && get().mode === requestedMode) return;
@@ -671,6 +720,22 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         ...get().notifications,
       ],
     });
+    if (get().remoteSyncActive) {
+      void remoteCreateFamily({
+        name: cleanName,
+        symbol,
+        defaultLanguage: get().settings.preferredLanguage,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            family: get().family ? { ...get().family!, id: serverId } : null,
+            members: get().members.map((m) => ({ ...m, familyId: serverId })),
+          });
+        });
+      });
+    }
   },
 
   updateFamily: (patch) => {
@@ -753,15 +818,41 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       family: nextFamily,
       invitations: [inv, ...get().invitations],
     });
+    if (get().remoteSyncActive && fam) {
+      void remoteCreateInvitation(fam.id, {
+        recipientName: inv.recipientName,
+        recipientEmail: inv.recipientEmail,
+        relationship: inv.relationship,
+        role: inv.role,
+        expiresInDays,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          const serverToken = typeof res.data?.inviteToken === "string" ? res.data.inviteToken : null;
+          if (!serverId) return;
+          set({
+            invitations: get().invitations.map((item) =>
+              item.id === inv.id
+                ? { ...item, id: serverId, token: serverToken ?? item.token }
+                : item,
+            ),
+          });
+        });
+      });
+    }
     return inv;
   },
 
   revokeInvitation: (invitationId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       invitations: get().invitations.map((inv) =>
         inv.id === invitationId ? { ...inv, status: "revoked" as const } : inv,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteRevokeInvitation(famId, invitationId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   resendInvitation: (invitationId) => {
@@ -833,6 +924,14 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { messages: [msg, ...get().messages] });
+    if (get().remoteSyncActive && fam) {
+      void remoteCreateMessage(fam.id, {
+        kind: msg.kind,
+        originalLanguage: msg.originalLanguage,
+        originalContent: msg.content,
+        translatedContent: msg.translatedContent,
+      }).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   markMessageHeard: (messageId) => {
@@ -856,6 +955,24 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { commitments: [item, ...get().commitments] });
+    const famId = get().family?.id;
+    if (get().remoteSyncActive && famId) {
+      void remoteCreateCommitment(famId, {
+        title: item.title,
+        requestedBy: item.requestedBy,
+        dueLabel: item.dueLabel,
+        category: item.category,
+        visibility: item.visibility,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            commitments: get().commitments.map((c) => (c.id === item.id ? { ...c, id: serverId } : c)),
+          });
+        });
+      });
+    }
   },
 
   updateCommitment: (commitmentId, patch) => {
@@ -875,6 +992,9 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
   },
 
   toggleCommitmentStatus: (commitmentId) => {
+    const target = get().commitments.find((c) => c.id === commitmentId);
+    const nextStatus: CommitmentItem["status"] = target?.status !== "completed" ? "completed" : "pending";
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.map((c) => {
         if (c.id !== commitmentId) return c;
@@ -886,6 +1006,11 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         };
       }),
     });
+    if (get().remoteSyncActive && famId && target) {
+      void remoteUpdateCommitmentStatus(famId, commitmentId, nextStatus).then((res) =>
+        handleRemoteResult(set, res),
+      );
+    }
   },
 
   addCareNote: (author, text) => {
@@ -914,6 +1039,27 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         voiceCloningEnabled: false,
       },
     });
+    if (get().remoteSyncActive) {
+      void remoteCreateTrustedContact({
+        contactName: contact.name,
+        relationLabel: contact.relation,
+        phoneNumber: contact.phone,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            settings: {
+              ...get().settings,
+              emergencyContacts: (get().settings.emergencyContacts ?? []).map((c) =>
+                c.id === next.id ? { ...c, id: serverId } : c,
+              ),
+              voiceCloningEnabled: false,
+            },
+          });
+        });
+      });
+    }
   },
 
   removeEmergencyContact: (contactId) => {
@@ -925,18 +1071,26 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         voiceCloningEnabled: false,
       },
     });
+    if (get().remoteSyncActive) {
+      void remoteDeleteTrustedContact(contactId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   deleteCommitment: (commitmentId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.filter((c) => c.id !== commitmentId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteCommitment(famId, commitmentId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addEvent: (input) => {
+    const famId = get().family?.id;
     const ev: FamilyEvent = {
       id: uid("evt"),
-      familyId: get().family?.id ?? "local",
+      familyId: famId ?? "local",
       title: input.title.trim(),
       dateLabel: input.dateLabel.trim(),
       isoDate: input.isoDate,
@@ -946,18 +1100,41 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { events: [ev, ...get().events] });
+    if (get().remoteSyncActive && famId) {
+      void remoteCreateEvent(famId, {
+        title: ev.title,
+        eventDate: ev.isoDate,
+        dateLabel: ev.dateLabel,
+        category: ev.category,
+        visibility: ev.visibility,
+        notes: ev.notes,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            events: get().events.map((item) => (item.id === ev.id ? { ...item, id: serverId } : item)),
+          });
+        });
+      });
+    }
   },
 
   deleteEvent: (eventId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       events: get().events.filter((e) => e.id !== eventId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteEvent(famId, eventId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addMemory: (input) => {
+    const famId = get().family?.id;
     const mem: MemoryEntry = {
       id: uid("mry"),
-      familyId: get().family?.id ?? "local",
+      familyId: famId ?? "local",
       title: input.title.trim(),
       category: input.category,
       creatorName: input.creatorName.trim() || get().settings.displayName || "You",
@@ -971,20 +1148,52 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { memories: [mem, ...get().memories] });
+    if (get().remoteSyncActive && famId) {
+      void remoteCreateMemory(famId, {
+        title: mem.title,
+        category: mem.category,
+        creatorName: mem.creatorName,
+        originalLanguage: mem.originalLanguage,
+        originalText: mem.originalText,
+        translatedText: mem.translatedText,
+        visibility: mem.visibility,
+        tags: mem.tags,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            memories: get().memories.map((item) => (item.id === mem.id ? { ...item, id: serverId } : item)),
+          });
+        });
+      });
+    }
   },
 
   toggleMemoryFavorite: (memoryId) => {
+    const target = get().memories.find((m) => m.id === memoryId);
+    const nextFav = !target?.favorite;
+    const famId = get().family?.id;
     commit(set, get, {
       memories: get().memories.map((m) =>
         m.id === memoryId ? { ...m, favorite: !m.favorite } : m,
       ),
     });
+    if (get().remoteSyncActive && famId && target) {
+      void remoteToggleMemoryFavorite(famId, memoryId, nextFav).then((res) =>
+        handleRemoteResult(set, res),
+      );
+    }
   },
 
   deleteMemory: (memoryId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       memories: get().memories.filter((m) => m.id !== memoryId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteMemory(famId, memoryId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addStoryProject: (input) => {
@@ -1032,21 +1241,48 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt,
     };
     commit(set, get, { stories: [project, ...get().stories] });
+    const famId = get().family?.id;
+    if (get().remoteSyncActive && famId && input.consentRecorded) {
+      void remoteCreateStory(famId, {
+        title: project.title,
+        narratorName: project.narratorName,
+        originalLanguage: project.originalLanguage,
+        originalTranscript: project.originalTranscript,
+        englishTranslation: project.englishTranslation,
+        visibility: project.visibility,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            stories: get().stories.map((st) => (st.id === project.id ? { ...st, id: serverId } : st)),
+          });
+        });
+      });
+    }
     return project;
   },
 
   approveStoryboard: (storyId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       stories: get().stories.map((st) =>
         st.id === storyId ? { ...st, storyboardApproved: true } : st,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteApproveStoryboard(famId, storyId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   deleteStoryProject: (storyId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       stories: get().stories.filter((st) => st.id !== storyId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteStory(famId, storyId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   runScamCheck: (submittedText, imagePreviewName, submittedUrl) => {
@@ -1059,6 +1295,23 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { scamChecks: [record, ...get().scamChecks] });
+    if (get().remoteSyncActive) {
+      void remoteAnalyzeSafety({
+        text: submittedText,
+        url: submittedUrl,
+        language: get().settings.preferredLanguage,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            scamChecks: get().scamChecks.map((sc) =>
+              sc.id === record.id ? { ...sc, id: serverId } : sc,
+            ),
+          });
+        });
+      });
+    }
     return record;
   },
 
@@ -1085,6 +1338,9 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
     commit(set, get, {
       scamChecks: get().scamChecks.filter((sc) => sc.id !== checkId),
     });
+    if (get().remoteSyncActive) {
+      void remoteDeleteSafety(checkId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addDocument: (input) => {
@@ -1109,18 +1365,27 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
     commit(set, get, {
       documents: get().documents.filter((d) => d.id !== docId),
     });
+    if (get().remoteSyncActive) {
+      void remoteDeleteDocument(docId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   markNotificationRead: (id) => {
     commit(set, get, {
       notifications: get().notifications.map((n) => (n.id === id ? { ...n, read: true } : n)),
     });
+    if (get().remoteSyncActive) {
+      void remoteMarkNotificationRead(id).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   markAllNotificationsRead: () => {
     commit(set, get, {
       notifications: get().notifications.map((n) => ({ ...n, read: true })),
     });
+    if (get().remoteSyncActive) {
+      void remoteMarkAllNotificationsRead().then((res) => handleRemoteResult(set, res));
+    }
   },
 
   appendConversationMessage: (msg) => {
@@ -1139,13 +1404,26 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
   },
 
   updateSettings: (patch) => {
-    commit(set, get, {
-      settings: {
-        ...get().settings,
-        ...patch,
-        // Hard safety invariant: voice cloning stays OFF
-        voiceCloningEnabled: false,
-      },
-    });
+    const nextSettings: PortalUserSettings = {
+      ...get().settings,
+      ...patch,
+      // Hard safety invariant: voice cloning stays OFF
+      voiceCloningEnabled: false,
+    };
+    commit(set, get, { settings: nextSettings });
+    if (get().remoteSyncActive) {
+      void remoteUpdateProfile({
+        displayName: nextSettings.displayName || undefined,
+        preferredLanguage: nextSettings.preferredLanguage,
+        timeZone: nextSettings.timeZone,
+        theme: nextSettings.theme,
+        accessibility: {
+          largeText: nextSettings.largeTextMode,
+          simplifiedMode: nextSettings.simplifiedElderMode,
+          reducedMotion: Boolean(nextSettings.reducedMotionPref),
+          highContrast: Boolean(nextSettings.highContrastMode),
+        },
+      }).then((res) => handleRemoteResult(set, res));
+    }
   },
 }));

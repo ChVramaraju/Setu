@@ -4,10 +4,11 @@ import { useCallback, useEffect, useState } from "react";
 import { VoiceSessionOverlay } from "@/components/assistant/VoiceSessionOverlay";
 import type { ServerSessionState } from "@/lib/auth/session";
 import type { AssistantVisualState } from "@/lib/assistant/voice-session";
+import { fetchProductionPortalSnapshot } from "@/services/portal-sync";
 import { usePortalStore } from "@/stores/portal-store";
 import { GlobalSearchModal } from "./GlobalSearchModal";
 import { PortalAtmosphere } from "./PortalAtmosphere";
-import { PortalProvider } from "./PortalContext";
+import { type BackendSyncState, PortalProvider } from "./PortalContext";
 import { PortalHeader } from "./PortalHeader";
 import { PortalNavigation } from "./PortalNavigation";
 import { WorkspaceTransition } from "./WorkspaceTransition";
@@ -34,7 +35,38 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
   const [assistantLevel, setAssistantLevel] = useState(0);
   const [rippleKey, setRippleKey] = useState(0);
   const [systemPrefersLight, setSystemPrefersLight] = useState(false);
+  const [backendSyncState, setBackendSyncState] = useState<BackendSyncState>("idle");
+  const [backendSyncError, setBackendSyncError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; tone: "info" | "success" | "caution" } | null>(null);
+
+  const refreshBackend = useCallback(async () => {
+    if (demoMode || !auth.authenticated) return;
+    setBackendSyncState("loading");
+    setBackendSyncError(null);
+    const result = await fetchProductionPortalSnapshot(auth.user?.id);
+    if (!result.ok || !result.snapshot) {
+      setBackendSyncState("error");
+      setBackendSyncError(result.error || "Unable to sync with Setu backend API.");
+      usePortalStore.getState().setRemoteSyncStatus(false, result.error);
+      return;
+    }
+    usePortalStore.setState((curr) => ({
+      ...curr,
+      ...result.snapshot,
+      settings: {
+        ...curr.settings,
+        ...(result.snapshot?.settings ?? {}),
+        voiceCloningEnabled: false,
+      },
+      hydrated: true,
+      mode: "production",
+      remoteSyncActive: true,
+      remoteSyncError: null,
+    }));
+    setBackendSyncState("synced");
+  }, [demoMode, auth.authenticated, auth.user?.id]);
+
+  const remoteSyncError = usePortalStore((s) => s.remoteSyncError);
 
   useEffect(() => {
     hydrate(
@@ -42,6 +74,37 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
       demoMode ? "demo" : "production",
     );
   }, [hydrate, demoMode, auth.user?.fullName]);
+
+  useEffect(() => {
+    if (demoMode || !auth.authenticated) return;
+    let active = true;
+    fetchProductionPortalSnapshot(auth.user?.id).then((result) => {
+      if (!active) return;
+      if (!result.ok || !result.snapshot) {
+        setBackendSyncState("error");
+        setBackendSyncError(result.error || "Unable to sync with Setu backend API.");
+        usePortalStore.getState().setRemoteSyncStatus(false, result.error);
+        return;
+      }
+      usePortalStore.setState((curr) => ({
+        ...curr,
+        ...result.snapshot,
+        settings: {
+          ...curr.settings,
+          ...(result.snapshot?.settings ?? {}),
+          voiceCloningEnabled: false,
+        },
+        hydrated: true,
+        mode: "production",
+        remoteSyncActive: true,
+        remoteSyncError: null,
+      }));
+      setBackendSyncState("synced");
+    });
+    return () => {
+      active = false;
+    };
+  }, [demoMode, auth.authenticated, auth.user?.id]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
@@ -97,6 +160,9 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
         auth,
         demoMode,
         basePath,
+        backendSyncState,
+        backendSyncError,
+        refreshBackend,
         assistantOpen,
         assistantState,
         assistantLevel,
@@ -131,6 +197,33 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
             <PortalHeader />
 
             <main className="mx-auto w-full max-w-[1380px] flex-1 px-4 pt-6 pb-28 sm:px-6 lg:px-8 lg:pb-12">
+              {!demoMode && auth.authenticated && (backendSyncState === "error" || remoteSyncError) && (
+                <div
+                  role="alert"
+                  className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#C87958]/45 bg-[#10243A]/90 px-4 py-3 text-sm text-[#F3E7D4]"
+                >
+                  <span>
+                    {backendSyncState === "error"
+                      ? `Could not load live family data from the backend API${backendSyncError ? `: ${backendSyncError}` : "."}`
+                      : `Backend sync error: ${remoteSyncError}`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshBackend()}
+                    className="rounded-lg border border-[#D6A45F]/55 px-3 py-1.5 text-xs font-medium text-[#F4D69A] hover:bg-[#D6A45F]/15"
+                  >
+                    Retry sync
+                  </button>
+                </div>
+              )}
+              {!demoMode && auth.authenticated && backendSyncState === "loading" && (
+                <div
+                  role="status"
+                  className="mb-5 rounded-xl border border-[#D6A45F]/25 bg-[#10243A]/60 px-4 py-2.5 text-xs text-[#F3E7D4]/80"
+                >
+                  Syncing your family workspace with Setu…
+                </div>
+              )}
               <WorkspaceTransition>{children}</WorkspaceTransition>
             </main>
           </div>
