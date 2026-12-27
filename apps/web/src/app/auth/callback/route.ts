@@ -14,6 +14,8 @@ import {
   setSessionCookies,
 } from "@/lib/auth/supabase-rest";
 
+const ALLOWED_OTP_TYPES = new Set(["signup", "recovery", "email", "invite", "magiclink", "email_change"]);
+
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const origin = getRequestOrigin(request);
@@ -41,6 +43,33 @@ export async function GET(request: Request) {
     return redirectWithError("auth_not_configured");
   }
 
+  // Handle cross-device email confirmation / recovery links using `token_hash` + `type`.
+  const tokenHash = url.searchParams.get("token_hash");
+  const otpType = url.searchParams.get("type") ?? "";
+  if (tokenHash && ALLOWED_OTP_TYPES.has(otpType)) {
+    try {
+      const upstream = await fetch(`${cfg.url}/auth/v1/verify`, {
+        method: "POST",
+        headers: authHeaders(cfg),
+        body: JSON.stringify({ token_hash: tokenHash, type: otpType }),
+        cache: "no-store",
+      });
+      const data = await upstream.json().catch(() => null);
+      const session = upstream.ok ? parseSessionPayload(data) : null;
+      if (!session) {
+        return redirectWithError(otpType === "recovery" ? "recovery_expired" : "verification_failed");
+      }
+      const dest = otpType === "recovery" ? AUTH_ROUTES.resetPassword : nextPath;
+      const res = NextResponse.redirect(new URL(dest, origin));
+      clearPkceCookies(res);
+      setSessionCookies(res, session);
+      return res;
+    } catch {
+      return redirectWithError("auth_unavailable");
+    }
+  }
+
+  // Handle standard PKCE callback (OAuth Google, email confirmation, or recovery).
   const code = url.searchParams.get("code");
   const verifier = store.get(AUTH_COOKIES.pkceVerifier)?.value ?? "";
   const returnedState = url.searchParams.get("state");

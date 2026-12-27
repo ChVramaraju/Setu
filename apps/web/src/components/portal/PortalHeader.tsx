@@ -17,10 +17,11 @@ export function PortalHeader() {
   const markAllNotificationsRead = usePortalStore((s) => s.markAllNotificationsRead);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
-  const displayName =
-    settings.displayName.trim() ||
-    auth.user?.fullName?.split(" ")[0] ||
-    (auth.authenticated ? "Account" : "Preview");
+  const displayName = demoMode
+    ? settings.displayName.trim() || "Arjun"
+    : auth.authenticated
+      ? auth.user?.fullName?.split(" ")[0] || auth.user?.email.split("@")[0] || "Account"
+      : settings.displayName.trim() || "Preview";
 
   return (
     <header className="sticky top-0 z-30 flex min-h-[68px] items-center justify-between gap-3 border-b border-[#D6A45F]/14 bg-[#081522]/82 px-4 backdrop-blur-xl sm:px-6 lg:px-8">

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+  AUTH_COOKIES,
   AUTH_NOT_CONFIGURED_MESSAGE,
   AUTH_ROUTES,
   getRequestOrigin,
@@ -8,6 +9,7 @@ import {
 import { firstZodFieldErrors, signupSchema } from "@/lib/auth/schemas";
 import {
   authHeaders,
+  createPkcePair,
   extractSupabaseErrorMessage,
   extractUserSummary,
   parseSessionPayload,
@@ -49,16 +51,22 @@ export async function POST(request: Request) {
 
   const origin = getRequestOrigin(request);
   const redirectTo = `${origin}${AUTH_ROUTES.callback}?next=${encodeURIComponent(AUTH_ROUTES.protectedEntry)}`;
+  const { verifier, challenge } = createPkcePair();
+
+  // GoTrue REST API reads `redirect_to` from the query string (not JSON body `email_redirect_to`).
+  const signupUrl = new URL(`${cfg.url}/auth/v1/signup`);
+  signupUrl.searchParams.set("redirect_to", redirectTo);
 
   try {
-    const upstream = await fetch(`${cfg.url}/auth/v1/signup`, {
+    const upstream = await fetch(signupUrl.toString(), {
       method: "POST",
       headers: authHeaders(cfg),
       body: JSON.stringify({
         email: parsed.data.email,
         password: parsed.data.password,
         data: { full_name: parsed.data.fullName },
-        email_redirect_to: redirectTo,
+        code_challenge: challenge,
+        code_challenge_method: "s256",
       }),
       cache: "no-store",
     });
@@ -85,11 +93,26 @@ export async function POST(request: Request) {
       return res;
     }
 
-    return NextResponse.json({
+    const res = NextResponse.json({
       user: extractUserSummary(data),
       needsEmailConfirmation: true,
       message: "Check your email to confirm your account before signing in.",
     });
+    res.cookies.set(AUTH_COOKIES.pkceVerifier, verifier, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 60 * 60 * 24,
+    });
+    res.cookies.set(AUTH_COOKIES.postAuthNext, AUTH_ROUTES.protectedEntry, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 60 * 60 * 24,
+    });
+    return res;
   } catch {
     return NextResponse.json(
       { error: { code: "AUTH_UNAVAILABLE", message: "Authentication service could not be reached right now." } },
