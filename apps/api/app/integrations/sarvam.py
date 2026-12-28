@@ -11,6 +11,7 @@ Validated against official documentation (https://docs.sarvam.ai/) on 2026-12-28
 """
 
 import asyncio
+import json
 import random
 import time
 from typing import Any, Literal
@@ -187,7 +188,7 @@ class SarvamProvider:
         if keyterms:
             clean_terms = [t.strip()[:64] for t in keyterms if t and t.strip()][:50]
             if clean_terms:
-                form["keyterms"] = clean_terms
+                form["keyterms"] = json.dumps(clean_terms)
         payload, latency_ms = await self._post(
             "/speech-to-text",
             data=form,
@@ -300,7 +301,7 @@ class SarvamProvider:
         system_prompt: str,
         history: list[dict[str, str]] | None = None,
         untrusted_context: str | None = None,
-        model: str = SARVAM_LLM_MODEL,
+        model: str = SARVAM_CONV_MODEL,
         temperature: float = 0.3,
         max_tokens: int = 512,
     ) -> dict[str, Any]:
@@ -328,13 +329,14 @@ class SarvamProvider:
                 if role in ("user", "assistant") and content:
                     messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": user_message})
+        effective_max_tokens = max(max_tokens, 1024) if model == SARVAM_LLM_MODEL else max_tokens
         payload, latency_ms = await self._post(
             "/v2/chat/completions",
             json_body={
                 "model": model,
                 "messages": messages,
                 "temperature": temperature,
-                "max_tokens": max_tokens,
+                "max_tokens": effective_max_tokens,
             },
         )
         choices = payload.get("choices") or []
@@ -362,7 +364,7 @@ class SarvamProvider:
         filename: str,
         mime_type: str,
         language_code: str = "en-IN",
-        output_format: Literal["markdown", "html", "json"] = "markdown",
+        output_format: Literal["md", "html", "json", "markdown"] = "md",
     ) -> dict[str, Any]:
         """POST /doc-ai/v1/job/parse using Sarvam Vision OCR."""
         if not file_bytes:
@@ -371,9 +373,10 @@ class SarvamProvider:
                 message="Document file cannot be empty.",
                 status_code=400,
             )
+        wire_fmt = "md" if output_format == "markdown" else output_format
         payload, latency_ms = await self._post(
             "/doc-ai/v1/job/parse",
-            data={"language_code": language_code, "output_format": output_format},
+            data={"language_code": language_code, "output_format": wire_fmt},
             files={"file": (filename, file_bytes, mime_type)},
         )
         return {

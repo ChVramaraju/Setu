@@ -256,9 +256,9 @@ class SetuSupervisor:
 
         if self._sarvam.configured:
             llm_model = (
-                SARVAM_CONV_MODEL
-                if specialist in ("general_companion", "reminder_briefing")
-                else SARVAM_LLM_MODEL
+                SARVAM_LLM_MODEL
+                if specialist in ("scam_shield", "document_companion")
+                else SARVAM_CONV_MODEL
             )
             try:
                 tools_invoked.append(f"sarvam_llm:{llm_model}")

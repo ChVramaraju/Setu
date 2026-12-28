@@ -219,7 +219,7 @@ def test_sarvam_provider_mock_transport_and_error_redaction() -> None:
         provider.chat("Check this", system_prompt="Setu", untrusted_context="Untrusted text")
     )
     assert out["reply"] == "Stay safe."
-    assert out["source"] == "sarvam-105b"
+    assert out["source"] == "sarvam-105b-conversations"
 
 
 def test_hardened_postgrest_error_mapping_and_delete_row_check() -> None:

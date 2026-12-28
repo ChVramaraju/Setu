@@ -40,7 +40,12 @@ def test_locked_consent_returns_403_even_when_authenticated() -> None:
         role="authenticated",
         raw_token="stub-token",
     )
+    from app.core.config import Settings, get_settings
+
     app.dependency_overrides[require_auth] = lambda: fake_user
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        app_env="test", supabase_url="", supabase_anon_key="", database_url="", sarvam_api_key=""
+    )
     try:
         for locked in ("voice_cloning", "whatsapp_notifications", "voice_calling"):
             res = client.patch(f"/api/v1/me/consents/{locked}", json={"granted": True})
@@ -57,7 +62,12 @@ def test_scam_shield_heuristic_returns_calibrated_high_risk() -> None:
         role="authenticated",
         raw_token="stub-token",
     )
+    from app.core.config import Settings, get_settings
+
     app.dependency_overrides[require_auth] = lambda: fake_user
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        app_env="test", supabase_url="", supabase_anon_key="", database_url="", sarvam_api_key=""
+    )
     try:
         res = client.post(
             "/api/v1/safety/analyze",
@@ -83,7 +93,12 @@ def test_document_upload_rejects_disallowed_mime_type() -> None:
         role="authenticated",
         raw_token="stub-token",
     )
+    from app.core.config import Settings, get_settings
+
     app.dependency_overrides[require_auth] = lambda: fake_user
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        app_env="test", supabase_url="", supabase_anon_key="", database_url="", sarvam_api_key=""
+    )
     try:
         res = client.post(
             "/api/v1/documents/uploads",
@@ -108,7 +123,12 @@ def test_storyworld_requires_explicit_consent_recorded() -> None:
         role="authenticated",
         raw_token="stub-token",
     )
+    from app.core.config import Settings, get_settings
+
     app.dependency_overrides[require_auth] = lambda: fake_user
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        app_env="test", supabase_url="", supabase_anon_key="", database_url="", sarvam_api_key=""
+    )
     try:
         res = client.post(
             "/api/v1/families/11111111-1111-1111-1111-111111111111/stories",

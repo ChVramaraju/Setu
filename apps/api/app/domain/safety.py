@@ -204,6 +204,7 @@ async def analyze_scam_with_model(
                 "verdicts and never request OTPs, PINs, or account credentials."
             ),
             untrusted_context=context_blob,
+            model="sarvam-105b-conversations",
             temperature=0.1,
             max_tokens=420,
         )
