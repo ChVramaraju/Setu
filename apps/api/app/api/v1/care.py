@@ -415,6 +415,67 @@ async def delete_reminder(
     return {"deleted": True, "id": rid}
 
 
+@router.post("/families/{family_id}/reminders/{reminder_id}/deliver", status_code=201)
+async def deliver_reminder_in_app(
+    family_id: str,
+    reminder_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Deliver a reminder strictly as an in-app notification (no external SMS/WhatsApp)."""
+    fid = str(parse_uuid(family_id, field_name="family_id"))
+    rid = str(parse_uuid(reminder_id, field_name="reminder_id"))
+    gw = DataGateway(settings)
+    rows = await gw.select_rows(
+        user,
+        "reminders",
+        sql=(
+            "SELECT id, title, schedule_label, category FROM public.reminders "
+            "WHERE family_id = $1::uuid AND id = $2::uuid AND owner_user_id = $3::uuid"
+        ),
+        sql_params=(fid, rid, user.user_id),
+        rest_params={
+            "family_id": f"eq.{fid}",
+            "id": f"eq.{rid}",
+            "owner_user_id": f"eq.{user.user_id}",
+        },
+        rest_select="id,title,schedule_label,category",
+    )
+    if not rows:
+        raise ApiAppError(code="NOT_FOUND", message="Reminder not found.", status_code=404)
+    rem = rows[0]
+    notif = await gw.insert_row(
+        user,
+        "notifications",
+        sql=(
+            "INSERT INTO public.notifications (user_id, family_id, title, detail, href) "
+            "VALUES ($1::uuid, $2::uuid, $3, $4, '/app/care') "
+            "RETURNING id, title, detail, href, created_at"
+        ),
+        sql_params=(
+            user.user_id,
+            fid,
+            f"Reminder: {rem.get('title', 'Family reminder')}",
+            (
+                f"Schedule: {rem.get('schedule_label', 'Once')} · "
+                f"Category: {rem.get('category', 'general')}"
+            ),
+        ),
+        rest_body={
+            "user_id": user.user_id,
+            "family_id": fid,
+            "title": f"Reminder: {rem.get('title', 'Family reminder')}",
+            "detail": (
+                f"Schedule: {rem.get('schedule_label', 'Once')} · "
+                f"Category: {rem.get('category', 'general')}"
+            ),
+            "href": "/app/care",
+        },
+        rest_select="id,title,detail,href,created_at",
+    )
+    return {"delivered": True, "channel": "in-app", "notification": notif}
+
+
 @router.get("/families/{family_id}/events")
 async def list_events(
     family_id: str,

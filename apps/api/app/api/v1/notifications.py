@@ -120,3 +120,40 @@ async def get_system_capabilities(
             "voice_cloning",
         ],
     }
+
+
+@router.get("/system/health-detail")
+async def get_system_health_detail(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Safe operator readiness checklist (strictly boolean flags, zero secret values)."""
+    return {
+        "env": settings.app_env,
+        "services": {
+            "supabaseAuthJwks": settings.auth_configured,
+            "supabasePostgrest": settings.postgrest_configured,
+            "directPostgresPool": settings.db_configured,
+            "storageSignedUrls": settings.storage_signing_configured,
+            "sarvamAi": settings.sarvam_configured,
+            "resendEmail": settings.email_configured,
+            "redisQueue": settings.redis_configured,
+        },
+        "missingEnvKeys": [
+            key
+            for key, ok in (
+                ("SARVAM_API_KEY", settings.sarvam_configured),
+                ("DATABASE_URL", settings.db_configured),
+                ("SUPABASE_SERVICE_ROLE_KEY", settings.storage_signing_configured),
+                ("RESEND_API_KEY/EMAIL_FROM", settings.email_configured),
+                ("REDIS_URL", settings.redis_configured),
+            )
+            if not ok
+        ],
+        "deferredIntegrations": [
+            "whatsapp",
+            "instagram",
+            "facebook",
+            "gmail",
+            "telegram",
+        ],
+    }

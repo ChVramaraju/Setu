@@ -1,5 +1,4 @@
 import hashlib
-import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -7,8 +6,10 @@ from fastapi import APIRouter, Depends
 from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiAppError
+from app.core.logging import get_logger
 from app.core.rate_limit import rate_limiter
-from app.domain.safety import analyze_scam_heuristically
+from app.domain.safety import analyze_scam_with_model, redact_sensitive_payload
+from app.integrations.sarvam import SarvamProvider
 from app.repositories.base import parse_uuid
 from app.repositories.data_gateway import DataGateway
 from app.schemas.contracts import (
@@ -16,17 +17,14 @@ from app.schemas.contracts import (
     ScamAnalysisResponse,
     ShareSafetyAnalysisRequest,
 )
+from app.services.audit import record_provider_usage
 
 router = APIRouter(prefix="/safety", tags=["safety"])
+logger = get_logger("safety")
 
 _SAFETY_HISTORY_COLS = (
     "id,risk_category,explanation,indicators,safe_next_steps,analysis_source,created_at"
 )
-_SENSITIVE_DIGITS_RE = re.compile(r"\b\d{4,}\b")
-
-
-def _redact_excerpt(raw: str) -> str:
-    return _SENSITIVE_DIGITS_RE.sub("[REDACTED]", raw)[:240]
 
 
 @router.post("/analyze")
@@ -36,7 +34,8 @@ async def analyze_safety_message(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
     rate_limiter.check(f"safety:{user.user_id}", limit=settings.rate_limit_ai_per_min)
-    result: ScamAnalysisResponse = analyze_scam_heuristically(payload)
+    sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
+    result: ScamAnalysisResponse = await analyze_scam_with_model(payload, sarvam)
     persisted_id: str | None = None
 
     # Persist minimized, digit-redacted metadata (SHA-256 hash — never raw OTP/PIN/card digits).
@@ -44,7 +43,7 @@ async def analyze_safety_message(
     if raw_source and (settings.db_configured or settings.postgrest_configured):
         try:
             text_hash = hashlib.sha256(raw_source.encode("utf-8")).hexdigest()
-            safe_excerpt = _redact_excerpt(raw_source)
+            safe_excerpt = redact_sensitive_payload(raw_source)[:240]
             gw = DataGateway(settings)
             row = await gw.insert_row(
                 user,
@@ -84,9 +83,22 @@ async def analyze_safety_message(
             )
             if row.get("id"):
                 persisted_id = str(row["id"])
-        except Exception:
-            # Never block a user's safety check if persistence is transiently unavailable.
-            pass
+            if result.analysis_source == "sarvam-105b":
+                await record_provider_usage(
+                    gw,
+                    user,
+                    provider="sarvam-105b",
+                    model_name="sarvam-105b",
+                    capability="llm",
+                    status="succeeded",
+                    input_units=len(safe_excerpt),
+                    output_units=len(result.explanation),
+                )
+        except Exception as exc:
+            logger.warning(
+                "safety_analyses persistence skipped",
+                extra={"context": {"errorType": type(exc).__name__}},
+            )
 
     data = result.model_dump(by_alias=True)
     if persisted_id:
@@ -152,7 +164,6 @@ async def share_safety_analysis(
     recipient_id = str(parse_uuid(payload.shared_with_user_id, field_name="sharedWithUserId"))
     gw = DataGateway(settings)
 
-    # Verify ownership of safety_analysis_id before sharing (defense-in-depth alongside RLS).
     owned = await gw.select_rows(
         user,
         "safety_analyses",
@@ -171,7 +182,6 @@ async def share_safety_analysis(
             status_code=404,
         )
 
-    # Verify recipient is an active member of family_id eligible for safety alerts.
     recipients = await gw.select_rows(
         user,
         "family_memberships",

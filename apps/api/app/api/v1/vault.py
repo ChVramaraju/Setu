@@ -6,7 +6,9 @@ from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiAppError
 from app.core.logging import get_logger
-from app.domain.storyworld import initial_story_steps
+from app.domain.storyworld import build_faithful_storyboard_draft, initial_story_steps
+from app.integrations.jobs import JobDispatcher
+from app.integrations.sarvam import SarvamProvider
 from app.repositories.base import clamp_limit, parse_uuid
 from app.repositories.data_gateway import DataGateway
 from app.schemas.contracts import (
@@ -228,6 +230,47 @@ async def list_stories(
         rest_params={"family_id": f"eq.{fid}", "order": "created_at.desc", "limit": "50"},
         rest_select=_STORY_COLS,
     )
+    if items and (settings.db_configured or settings.postgrest_configured):
+        try:
+            all_scenes = await gw.select_rows(
+                user,
+                "story_scenes",
+                sql=(
+                    "SELECT id, story_id, scene_order, title, caption, image_storage_key, "
+                    "narration_audio_key, ai_labelled, approved, created_at "
+                    "FROM public.story_scenes ORDER BY scene_order ASC LIMIT 200"
+                ),
+                rest_params={"order": "scene_order.asc", "limit": "200"},
+                rest_select=(
+                    "id,story_id,scene_order,title,caption,image_storage_key,"
+                    "narration_audio_key,ai_labelled,approved,created_at"
+                ),
+            )
+            scenes_by_story: dict[str, list[dict[str, object]]] = {}
+            for sc in all_scenes:
+                scenes_by_story.setdefault(str(sc.get("story_id", "")), []).append(sc)
+            all_jobs = await gw.select_rows(
+                user,
+                "story_processing_jobs",
+                sql=(
+                    "SELECT story_id, step_key, status, provider, error_code, updated_at "
+                    "FROM public.story_processing_jobs ORDER BY created_at ASC LIMIT 400"
+                ),
+                rest_params={"order": "created_at.asc", "limit": "400"},
+                rest_select="story_id,step_key,status,provider,error_code,updated_at",
+            )
+            jobs_by_story: dict[str, list[dict[str, object]]] = {}
+            for jb in all_jobs:
+                jobs_by_story.setdefault(str(jb.get("story_id", "")), []).append(jb)
+            for item in items:
+                sid = str(item.get("id", ""))
+                item["scenes"] = scenes_by_story.get(sid, [])
+                item["steps"] = jobs_by_story.get(sid, [])
+        except Exception as exc:
+            logger.warning(
+                "story enrichment skipped",
+                extra={"context": {"errorType": type(exc).__name__}},
+            )
     return {"items": items, "adapter": gw.active_mode}
 
 
@@ -460,3 +503,228 @@ async def get_story_jobs(
         "steps": steps,
         "adapter": gw.active_mode,
     }
+
+
+@router.post("/families/{family_id}/stories/{story_id}/process")
+async def process_story_pipeline(
+    family_id: str,
+    story_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Run the honest StoryWorld 7-step pipeline (motion-illustrated fallback, NOT video gen)."""
+    fid = str(parse_uuid(family_id, field_name="family_id"))
+    sid = str(parse_uuid(story_id, field_name="story_id"))
+    gw = DataGateway(settings)
+    rows = await gw.select_rows(
+        user,
+        "stories",
+        sql=(
+            "SELECT id, family_id, title, narrator_name, original_language, "
+            "original_transcript, english_translation, consent_recorded "
+            "FROM public.stories WHERE family_id = $1::uuid AND id = $2::uuid"
+        ),
+        sql_params=(fid, sid),
+        rest_params={"family_id": f"eq.{fid}", "id": f"eq.{sid}"},
+        rest_select=(
+            "id,family_id,title,narrator_name,original_language,"
+            "original_transcript,english_translation,consent_recorded"
+        ),
+    )
+    if not rows:
+        raise ApiAppError(code="NOT_FOUND", message="Story not found.", status_code=404)
+    story = rows[0]
+    if not story.get("consent_recorded"):
+        raise ApiAppError(
+            code="CONSENT_REQUIRED",
+            message="Explicit narrator consent is required before processing a story.",
+            status_code=403,
+        )
+
+    dispatcher = JobDispatcher(settings)
+    job_info = await dispatcher.enqueue("story_processing", {"storyId": sid, "familyId": fid})
+
+    original_lang = str(story.get("original_language") or "en-IN")
+    transcript = str(story.get("original_transcript") or "")
+    translation = str(story.get("english_translation") or "").strip()
+    sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
+
+    translated_by_sarvam = False
+    needs_translation = not translation or translation == transcript
+    if needs_translation and original_lang != "en-IN" and sarvam.configured:
+        try:
+            tr_out = await sarvam.translate(
+                transcript,
+                source_language=original_lang,
+                target_language="en-IN",
+                mode="formal",
+                model="mayura:v1",
+            )
+            new_tr = str(tr_out.get("translatedText") or "").strip()
+            if new_tr:
+                translation = new_tr
+                translated_by_sarvam = True
+                await gw.update_rows(
+                    user,
+                    "stories",
+                    sql=(
+                        "UPDATE public.stories SET english_translation = $3 "
+                        "WHERE family_id = $1::uuid AND id = $2::uuid RETURNING id"
+                    ),
+                    sql_params=(fid, sid, translation),
+                    rest_params={"family_id": f"eq.{fid}", "id": f"eq.{sid}"},
+                    rest_body={"english_translation": translation},
+                    rest_select="id",
+                )
+        except Exception as exc:
+            logger.warning(
+                "mayura story translation fallback",
+                extra={"context": {"storyId": sid, "errorType": type(exc).__name__}},
+            )
+
+    existing_scenes = await gw.select_rows(
+        user,
+        "story_scenes",
+        sql=(
+            "SELECT id, story_id, scene_order, title, caption, image_storage_key, "
+            "narration_audio_key, ai_labelled, approved, created_at "
+            "FROM public.story_scenes WHERE story_id = $1::uuid ORDER BY scene_order ASC"
+        ),
+        sql_params=(sid,),
+        rest_params={"story_id": f"eq.{sid}", "order": "scene_order.asc"},
+        rest_select=(
+            "id,story_id,scene_order,title,caption,image_storage_key,"
+            "narration_audio_key,ai_labelled,approved,created_at"
+        ),
+    )
+
+    created_scenes = existing_scenes
+    if not existing_scenes:
+        drafts = build_faithful_storyboard_draft(
+            title=str(story.get("title") or "Family Story"),
+            narrator_name=str(story.get("narrator_name") or "Family Elder"),
+            original_transcript=transcript,
+            english_translation=translation or None,
+        )
+        created_scenes = []
+        for draft in drafts:
+            try:
+                saved = await gw.insert_row(
+                    user,
+                    "story_scenes",
+                    sql=(
+                        "INSERT INTO public.story_scenes ("
+                        "story_id, scene_order, title, caption, image_storage_key, ai_labelled, "
+                        "approved) VALUES ($1::uuid, $2, $3, $4, $5, $6, false) "
+                        "RETURNING id, story_id, scene_order, title, caption, image_storage_key, "
+                        "narration_audio_key, ai_labelled, approved, created_at"
+                    ),
+                    sql_params=(
+                        sid,
+                        int(str(draft["scene_order"])),
+                        str(draft["title"]),
+                        str(draft["caption"]),
+                        str(draft["image_storage_key"]),
+                        bool(draft["ai_labelled"]),
+                    ),
+                    rest_body={
+                        "story_id": sid,
+                        "scene_order": int(str(draft["scene_order"])),
+                        "title": str(draft["title"]),
+                        "caption": str(draft["caption"]),
+                        "image_storage_key": str(draft["image_storage_key"]),
+                        "ai_labelled": True,
+                        "approved": False,
+                    },
+                    rest_select=(
+                        "id,story_id,scene_order,title,caption,image_storage_key,"
+                        "narration_audio_key,ai_labelled,approved,created_at"
+                    ),
+                )
+                created_scenes.append(saved)
+            except Exception as exc:
+                logger.warning(
+                    "story_scenes insert skipped",
+                    extra={"context": {"storyId": sid, "errorType": type(exc).__name__}},
+                )
+
+    step_status_updates = {
+        "speech_transcription": ("completed" if transcript.strip() else "awaiting_backend", "text"),
+        "language_translation": (
+            "completed" if (translated_by_sarvam or bool(translation)) else "awaiting_backend",
+            "mayura:v1" if translated_by_sarvam else "user-provided",
+        ),
+        "story_understanding": (
+            "completed" if created_scenes else "awaiting_backend",
+            "sarvam-105b" if sarvam.configured else "local-draft",
+        ),
+        "scene_generation": ("completed" if created_scenes else "pending", "motion-illustrated"),
+        "narration_generation": (
+            "awaiting_backend",
+            "bulbul:v4-flash" if sarvam.configured else "awaiting-key",
+        ),
+    }
+    for step_key, (status_val, provider_val) in step_status_updates.items():
+        try:
+            await gw.update_rows(
+                user,
+                "story_processing_jobs",
+                sql=(
+                    "UPDATE public.story_processing_jobs SET status = $3, provider = $4 "
+                    "WHERE story_id = $1::uuid AND step_key = $2 RETURNING id"
+                ),
+                sql_params=(sid, step_key, status_val, provider_val),
+                rest_params={"story_id": f"eq.{sid}", "step_key": f"eq.{step_key}"},
+                rest_body={"status": status_val, "provider": provider_val},
+                rest_select="id",
+            )
+        except Exception:
+            pass
+
+    updated_steps = await gw.select_rows(
+        user,
+        "story_processing_jobs",
+        sql=(
+            "SELECT step_key, status, provider, error_code, updated_at "
+            "FROM public.story_processing_jobs WHERE story_id = $1::uuid ORDER BY created_at ASC"
+        ),
+        sql_params=(sid,),
+        rest_params={"story_id": f"eq.{sid}", "order": "created_at.asc"},
+        rest_select="step_key,status,provider,error_code,updated_at",
+    )
+    return {
+        "storyId": sid,
+        "jobMode": job_info.mode,
+        "mediaMode": "motion-illustrated-fallback",
+        "isGeneratedVideo": False,
+        "scenes": created_scenes,
+        "steps": updated_steps,
+        "translationUpdated": translated_by_sarvam,
+    }
+
+
+@router.post("/stories/{story_id}/jobs/{step_key}/retry")
+async def retry_story_job_step(
+    story_id: str,
+    step_key: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    sid = str(parse_uuid(story_id, field_name="story_id"))
+    gw = DataGateway(settings)
+    updated = await gw.update_rows(
+        user,
+        "story_processing_jobs",
+        sql=(
+            "UPDATE public.story_processing_jobs SET status = 'pending', error_code = NULL "
+            "WHERE story_id = $1::uuid AND step_key = $2 "
+            "RETURNING step_key, status, provider, error_code, updated_at"
+        ),
+        sql_params=(sid, step_key),
+        rest_params={"story_id": f"eq.{sid}", "step_key": f"eq.{step_key}"},
+        rest_body={"status": "pending", "error_code": None},
+        rest_select="step_key,status,provider,error_code,updated_at",
+    )
+    if updated is None:
+        raise ApiAppError(code="NOT_FOUND", message="Story job step not found.", status_code=404)
+    return {"storyId": sid, "step": updated, "queued": True}

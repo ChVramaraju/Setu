@@ -1,5 +1,10 @@
+"""Document Companion extraction, PDF parsing, comparison, and cautious Q&A."""
+
+import io
 import re
 from typing import Literal
+
+from pypdf import PdfReader
 
 DocumentCategory = Literal[
     "insurance",
@@ -20,6 +25,11 @@ _DATE_RE = re.compile(
 )
 _AMOUNT_RE = re.compile(
     r"(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d{1,2})?",
+    re.IGNORECASE,
+)
+_DEADLINE_LINE_RE = re.compile(
+    r"[^\n.]{0,80}\b(?:due date|last date|deadline|expires?|renewal|valid till|pay by)\b"
+    r"[^\n.]{0,80}",
     re.IGNORECASE,
 )
 
@@ -82,22 +92,68 @@ def classify_document(file_name: str, text: str) -> DocumentCategory:
     return "general"
 
 
-def extract_document_locally(file_name: str, text: str) -> dict[str, object]:
+def extract_text_from_upload_bytes(
+    file_bytes: bytes,
+    *,
+    file_name: str,
+    mime_type: str,
+    max_pages: int = 20,
+) -> tuple[str, list[dict[str, object]], str]:
+    """Extract embedded text from TXT/CSV/MD or digital PDFs without external OCR."""
+    lower_name = file_name.lower()
+    if mime_type.startswith("text/") or lower_name.endswith((".txt", ".md", ".csv")):
+        return (
+            file_bytes.decode("utf-8", errors="replace")[:24_000],
+            [{"page": 1, "method": "plain-text"}],
+            "local-extraction",
+        )
+    if mime_type == "application/pdf" or lower_name.endswith(".pdf"):
+        try:
+            reader = PdfReader(io.BytesIO(file_bytes))
+            parts: list[str] = []
+            refs: list[dict[str, object]] = []
+            for idx, page in enumerate(reader.pages[:max_pages], start=1):
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    parts.append(txt)
+                    refs.append({"page": idx, "chars": len(txt), "method": "pdf-text"})
+            joined = "\n\n".join(parts)[:24_000]
+            if not joined:
+                return (
+                    "",
+                    [],
+                    "ocr-required",
+                )
+            return joined, refs, "local-pdf-text"
+        except Exception:
+            return "", [], "ocr-required"
+    return "", [], "ocr-required"
+
+
+def extract_document_locally(
+    file_name: str,
+    text: str,
+    *,
+    page_references: list[dict[str, object]] | None = None,
+    source_label: str = "local-extraction",
+) -> dict[str, object]:
     """Deterministic local document metadata extraction (NOT legal/medical/financial advice)."""
     category = classify_document(file_name, text)
     dates = list(dict.fromkeys(_DATE_RE.findall(text)))[:12]
     amounts = list(dict.fromkeys(_AMOUNT_RE.findall(text)))[:12]
+    deadlines = [m.strip()[:160] for m in dict.fromkeys(_DEADLINE_LINE_RE.findall(text))][:6]
 
-    summary_parts = [
-        f"Classified locally as '{category}' from visible text/filename.",
-    ]
+    summary_parts = [f"Classified locally as '{category}' from visible text/filename."]
     if dates:
         summary_parts.append(f"Visible date(s): {', '.join(dates[:4])}.")
     if amounts:
         summary_parts.append(f"Visible amount(s): {', '.join(amounts[:4])}.")
+    if deadlines:
+        summary_parts.append(f"Deadline cue(s): {deadlines[0]}.")
     if not text.strip():
         summary_parts.append(
-            "No plain text supplied yet; server-side OCR activates when vision provider is enabled."
+            "No embedded text found (likely a scanned PDF or image); Sarvam Vision OCR "
+            "activates once SARVAM_API_KEY is configured."
         )
     summary_parts.append(
         "Informational only — verify details on the original document with a qualified advisor."
@@ -108,10 +164,10 @@ def extract_document_locally(file_name: str, text: str) -> dict[str, object]:
         "summary": " ".join(summary_parts),
         "detectedDates": dates,
         "detectedAmounts": amounts,
-        "importantClauses": [],
+        "importantClauses": deadlines,
         "questionsForProfessional": _QUESTIONS_BY_CATEGORY[category],
-        "pageReferences": [],
-        "source": "local-extraction",
+        "pageReferences": page_references or [],
+        "source": source_label,
     }
 
 
@@ -148,4 +204,71 @@ def answer_document_question_locally(
         "answer": answer,
         "evidencePages": [],
         "source": "local-extraction",
+    }
+
+
+def _str_set(raw: object) -> set[str]:
+    if not isinstance(raw, list):
+        return set()
+    return {str(item) for item in raw}
+
+
+def compare_document_extractions(
+    doc_a: dict[str, object],
+    doc_b: dict[str, object],
+) -> dict[str, object]:
+    """Compare dates, amounts, clauses, and categories between two authorized documents."""
+    dates_a = _str_set(doc_a.get("detected_dates"))
+    dates_b = _str_set(doc_b.get("detected_dates"))
+    amounts_a = _str_set(doc_a.get("detected_amounts"))
+    amounts_b = _str_set(doc_b.get("detected_amounts"))
+    cat_a = str(doc_a.get("category") or "general")
+    cat_b = str(doc_b.get("category") or "general")
+
+    highlights: list[str] = []
+    if cat_a != cat_b:
+        highlights.append(f"Categories differ: '{cat_a}' vs '{cat_b}'.")
+    else:
+        highlights.append(f"Both documents are categorized as '{cat_a}'.")
+    if dates_a - dates_b:
+        only_a = ", ".join(sorted(dates_a - dates_b)[:5])
+        highlights.append(f"Dates only in first document: {only_a}.")
+    if dates_b - dates_a:
+        only_b = ", ".join(sorted(dates_b - dates_a)[:5])
+        highlights.append(f"Dates only in second document: {only_b}.")
+    if amounts_a - amounts_b:
+        highlights.append(
+            f"Amounts only in first document: {', '.join(sorted(amounts_a - amounts_b)[:5])}."
+        )
+    if amounts_b - amounts_a:
+        highlights.append(
+            f"Amounts only in second document: {', '.join(sorted(amounts_b - amounts_a)[:5])}."
+        )
+    if not (dates_a ^ dates_b) and not (amounts_a ^ amounts_b):
+        highlights.append(
+            "No numeric amount or date differences detected between extracted metadata."
+        )
+
+    return {
+        "documentA": {
+            "id": str(doc_a.get("id", "")),
+            "fileName": str(doc_a.get("file_name", "")),
+            "category": cat_a,
+            "dates": sorted(dates_a),
+            "amounts": sorted(amounts_a),
+        },
+        "documentB": {
+            "id": str(doc_b.get("id", "")),
+            "fileName": str(doc_b.get("file_name", "")),
+            "category": cat_b,
+            "dates": sorted(dates_b),
+            "amounts": sorted(amounts_b),
+        },
+        "sharedDates": sorted(dates_a & dates_b),
+        "sharedAmounts": sorted(amounts_a & amounts_b),
+        "highlights": highlights,
+        "disclaimer": (
+            "Comparison covers extracted text metadata only — verify original printed pages "
+            "with a qualified advisor."
+        ),
     }

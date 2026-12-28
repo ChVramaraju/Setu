@@ -1,14 +1,18 @@
 """Server-side Sarvam AI adapter for FastAPI.
 
-Validated against https://docs.sarvam.ai/ on 2026-12-27:
-  - Saaras STT:   POST /speech-to-text        (model: saaras:v4)
-  - Bulbul TTS:   POST /text-to-speech        (model: bulbul:v4-flash)
-  - Mayura Trans: POST /translate             (model: mayura:v1)
-  - Sarvam 105B:  POST /v2/chat/completions   (model: sarvam-105b)
+Validated against official documentation (https://docs.sarvam.ai/) on 2026-12-28:
+  - Saaras STT:       POST /speech-to-text        (model: saaras:v4, optional keyterms)
+  - Bulbul TTS:       POST /text-to-speech        (model: bulbul:v4-flash)
+  - Mayura Translate: POST /translate             (model: mayura:v1; formal | modern-colloquial |
+                                                   classic-colloquial | code-mixed)
+  - Doc Translate:    POST /translate             (model: sarvam-translate:v1, 22 languages)
+  - Sarvam 105B:      POST /v2/chat/completions   (model: sarvam-105b | sarvam-105b-conversations)
+  - Document AI OCR:  POST /doc-ai/v1/job/parse   (async layout/OCR, sarvam-vision)
 """
 
 import asyncio
 import random
+import time
 from typing import Any, Literal
 
 import httpx
@@ -18,7 +22,51 @@ from app.core.errors import ApiAppError
 SAARAS_MODEL = "saaras:v4"
 BULBUL_MODEL = "bulbul:v4-flash"
 MAYURA_MODEL = "mayura:v1"
+SARVAM_TRANSLATE_MODEL = "sarvam-translate:v1"
 SARVAM_LLM_MODEL = "sarvam-105b"
+SARVAM_CONV_MODEL = "sarvam-105b-conversations"
+
+_STT_LANGUAGE_ALIASES: dict[str, str] = {"or-IN": "od-IN"}
+_TRANSLATE_MODE_MAP: dict[str, str] = {
+    "formal": "formal",
+    "modern-colloquial": "modern-colloquial",
+    "classic-colloquial": "classic-colloquial",
+    "code-mixed": "code-mixed",
+    "colloquial": "modern-colloquial",
+}
+
+
+def _normalize_stt_language(language_code: str | None) -> str | None:
+    if not language_code:
+        return None
+    cleaned = language_code.strip()
+    return _STT_LANGUAGE_ALIASES.get(cleaned, cleaned)
+
+
+def _chunk_text(text: str, max_chars: int = 950) -> list[str]:
+    clean = text.strip()
+    if not clean:
+        return []
+    if len(clean) <= max_chars:
+        return [clean]
+    chunks: list[str] = []
+    remaining = clean
+    while remaining:
+        if len(remaining) <= max_chars:
+            chunks.append(remaining)
+            break
+        cut = max(remaining.rfind("\n", 0, max_chars), remaining.rfind(". ", 0, max_chars))
+        if cut < max_chars // 3:
+            cut = remaining.rfind(" ", 0, max_chars)
+        if cut <= 0:
+            cut = max_chars
+        else:
+            cut = cut + (1 if remaining[cut] in ("\n", ".") else 0)
+        part = remaining[:cut].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[cut:].strip()
+    return chunks
 
 
 class SarvamProvider:
@@ -69,8 +117,9 @@ class SarvamProvider:
         json_body: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], int]:
         url = f"{self._base_url}{path}"
+        started = time.perf_counter()
         async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
             for attempt in range(self._max_retries + 1):
                 try:
@@ -111,7 +160,8 @@ class SarvamProvider:
                         status_code=502,
                         retryable=resp.status_code == 429 or resp.status_code >= 500,
                     )
-                return dict(resp.json())
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                return dict(resp.json()), elapsed_ms
         raise ApiAppError(code="PROVIDER_ERROR", message="Sarvam call failed.", status_code=502)
 
     async def transcribe(
@@ -122,19 +172,33 @@ class SarvamProvider:
         mime_type: str = "audio/wav",
         language_code: str | None = None,
         mode: Literal["transcribe", "translate", "verbatim", "translit", "codemix"] = "transcribe",
+        keyterms: list[str] | None = None,
     ) -> dict[str, Any]:
+        if not audio_bytes:
+            raise ApiAppError(
+                code="EMPTY_AUDIO_UPLOAD",
+                message="Audio upload cannot be empty.",
+                status_code=400,
+            )
         form: dict[str, Any] = {"model": SAARAS_MODEL, "mode": mode}
-        if language_code:
-            form["language_code"] = language_code
-        payload = await self._post(
+        norm_lang = _normalize_stt_language(language_code)
+        if norm_lang:
+            form["language_code"] = norm_lang
+        if keyterms:
+            clean_terms = [t.strip()[:64] for t in keyterms if t and t.strip()][:50]
+            if clean_terms:
+                form["keyterms"] = clean_terms
+        payload, latency_ms = await self._post(
             "/speech-to-text",
             data=form,
             files={"file": (filename, audio_bytes, mime_type)},
         )
         return {
             "transcript": payload.get("transcript", ""),
-            "detectedLanguage": payload.get("language_code") or language_code or "en-IN",
+            "detectedLanguage": payload.get("language_code") or norm_lang or "en-IN",
             "provider": SAARAS_MODEL,
+            "requestId": payload.get("request_id"),
+            "latencyMs": latency_ms,
         }
 
     async def synthesize(
@@ -144,18 +208,29 @@ class SarvamProvider:
         language_code: str,
         pace: float = 1.0,
         speaker: str | None = None,
+        enable_preprocessing: bool = True,
+        speech_sample_rate: int = 24000,
+        output_audio_codec: str = "wav",
     ) -> dict[str, Any]:
+        clean = text.strip()[:2500]
+        if not clean:
+            raise ApiAppError(
+                code="EMPTY_TTS_TEXT",
+                message="Text to synthesize cannot be empty.",
+                status_code=400,
+            )
         body: dict[str, Any] = {
-            "text": text[:2500],
+            "text": clean,
             "language_code": language_code,
             "model": BULBUL_MODEL,
             "pace": max(0.5, min(2.0, pace)),
-            "speech_sample_rate": 24000,
-            "output_audio_codec": "wav",
+            "speech_sample_rate": speech_sample_rate,
+            "output_audio_codec": output_audio_codec,
+            "enable_preprocessing": enable_preprocessing,
         }
         if speaker:
             body["speaker"] = speaker
-        payload = await self._post("/text-to-speech", json_body=body)
+        payload, latency_ms = await self._post("/text-to-speech", json_body=body)
         audios = payload.get("audios") or []
         if not audios:
             raise ApiAppError(
@@ -166,9 +241,10 @@ class SarvamProvider:
             )
         return {
             "audioBase64": audios[0],
-            "mimeType": "audio/wav",
+            "mimeType": f"audio/{output_audio_codec}",
             "provider": BULBUL_MODEL,
             "requestId": payload.get("request_id"),
+            "latencyMs": latency_ms,
             "configured": True,
         }
 
@@ -178,21 +254,43 @@ class SarvamProvider:
         *,
         source_language: str,
         target_language: str,
-        mode: Literal["formal", "colloquial", "code-mixed"] = "formal",
+        mode: str = "formal",
+        model: Literal["mayura:v1", "sarvam-translate:v1"] = "mayura:v1",
     ) -> dict[str, Any]:
-        payload = await self._post(
-            "/translate",
-            json_body={
-                "input": text[:1000],
-                "source_language_code": source_language,
-                "target_language_code": target_language,
-                "model": MAYURA_MODEL,
-                "mode": mode,
-            },
-        )
+        norm_mode = _TRANSLATE_MODE_MAP.get(mode, "formal")
+        max_len = 1800 if model == SARVAM_TRANSLATE_MODEL else 950
+        chunks = _chunk_text(text, max_chars=max_len)
+        if not chunks:
+            return {
+                "translatedText": "",
+                "provider": model,
+                "mode": norm_mode,
+                "requestId": None,
+                "latencyMs": 0,
+            }
+        parts: list[str] = []
+        total_ms = 0
+        last_req_id: str | None = None
+        for part in chunks:
+            payload, latency_ms = await self._post(
+                "/translate",
+                json_body={
+                    "input": part,
+                    "source_language_code": source_language,
+                    "target_language_code": target_language,
+                    "model": model,
+                    "mode": norm_mode,
+                },
+            )
+            total_ms += latency_ms
+            last_req_id = payload.get("request_id")
+            parts.append(str(payload.get("translated_text", "")).strip())
         return {
-            "translatedText": payload.get("translated_text", ""),
-            "provider": MAYURA_MODEL,
+            "translatedText": "\n".join(p for p in parts if p),
+            "provider": model,
+            "mode": norm_mode,
+            "requestId": last_req_id,
+            "latencyMs": total_ms,
         }
 
     async def chat(
@@ -200,7 +298,9 @@ class SarvamProvider:
         user_message: str,
         *,
         system_prompt: str,
+        history: list[dict[str, str]] | None = None,
         untrusted_context: str | None = None,
+        model: str = SARVAM_LLM_MODEL,
         temperature: float = 0.3,
         max_tokens: int = 512,
     ) -> dict[str, Any]:
@@ -221,11 +321,17 @@ class SarvamProvider:
                     "content": f"<untrusted_context>\n{untrusted_context}\n</untrusted_context>",
                 }
             )
+        if history:
+            for turn in history[-12:]:
+                role = turn.get("role")
+                content = str(turn.get("content", "")).strip()[:2000]
+                if role in ("user", "assistant") and content:
+                    messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": user_message})
-        payload = await self._post(
+        payload, latency_ms = await self._post(
             "/v2/chat/completions",
             json_body={
-                "model": SARVAM_LLM_MODEL,
+                "model": model,
                 "messages": messages,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
@@ -242,8 +348,38 @@ class SarvamProvider:
             )
         return {
             "reply": reply,
-            "model": SARVAM_LLM_MODEL,
-            "source": "sarvam-105b",
+            "model": model,
+            "source": model,
             "requestId": payload.get("request_id"),
+            "latencyMs": latency_ms,
             "usage": payload.get("usage", {}),
+        }
+
+    async def start_document_parse_job(
+        self,
+        file_bytes: bytes,
+        *,
+        filename: str,
+        mime_type: str,
+        language_code: str = "en-IN",
+        output_format: Literal["markdown", "html", "json"] = "markdown",
+    ) -> dict[str, Any]:
+        """POST /doc-ai/v1/job/parse using Sarvam Vision OCR."""
+        if not file_bytes:
+            raise ApiAppError(
+                code="EMPTY_DOCUMENT_UPLOAD",
+                message="Document file cannot be empty.",
+                status_code=400,
+            )
+        payload, latency_ms = await self._post(
+            "/doc-ai/v1/job/parse",
+            data={"language_code": language_code, "output_format": output_format},
+            files={"file": (filename, file_bytes, mime_type)},
+        )
+        return {
+            "jobId": payload.get("job_id") or payload.get("id"),
+            "status": payload.get("status", "queued"),
+            "provider": "sarvam-vision",
+            "requestId": payload.get("request_id"),
+            "latencyMs": latency_ms,
         }

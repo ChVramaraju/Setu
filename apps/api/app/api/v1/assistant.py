@@ -1,13 +1,13 @@
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 
 from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiAppError
 from app.core.rate_limit import rate_limiter
-from app.integrations.orchestrator import AssistantOrchestrator
+from app.integrations.orchestrator import SetuSupervisor
 from app.integrations.sarvam import SarvamProvider
 from app.repositories.base import parse_uuid
 from app.repositories.data_gateway import DataGateway
@@ -21,6 +21,22 @@ from app.schemas.contracts import (
 from app.services.audit import record_provider_usage
 
 router = APIRouter(tags=["assistant"])
+
+_MAX_STT_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MiB
+_ALLOWED_AUDIO_MIMES: frozenset[str] = frozenset(
+    {
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/webm",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/ogg",
+        "audio/flac",
+    }
+)
 
 
 async def _load_authorized_family_context(
@@ -73,19 +89,22 @@ async def assistant_chat(
         authorized_context = await _load_authorized_family_context(gw, user, payload.family_id)
 
     sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
-    orchestrator = AssistantOrchestrator(sarvam)
-    res = await orchestrator.respond(
+    supervisor = SetuSupervisor(sarvam)
+    history = [{"role": t.role, "content": t.content} for t in payload.history]
+    res = await supervisor.respond(
         message=payload.message,
         language=payload.language,
+        history=history,
         authorized_context=authorized_context,
+        active_route=payload.active_route,
     )
     if settings.db_configured or settings.postgrest_configured:
         gw = DataGateway(settings)
         await record_provider_usage(
             gw,
             user,
-            provider=str(res.get("source", "local-orchestrator")),
-            model_name=str(res.get("model", "local")),
+            provider=str(res.get("source", "local-supervisor")),
+            model_name=str(res.get("model") or "local-supervisor"),
             capability="llm",
             status="succeeded",
             family_id=payload.family_id,
@@ -161,10 +180,17 @@ async def update_voice_session_state(
 
 
 @router.post("/assistant/stt")
-async def stt_boundary(
+async def stt_transcribe(
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
+    file: Annotated[UploadFile, File()],
+    language: Annotated[str | None, Form()] = None,
+    mode: Annotated[
+        Literal["transcribe", "translate", "verbatim", "translit", "codemix"], Form()
+    ] = "transcribe",
+    keyterms: Annotated[str | None, Form()] = None,
 ) -> dict[str, object]:
+    """Real multipart Saaras v4 STT endpoint (no raw audio logged or persisted)."""
     rate_limiter.check(f"ai:{user.user_id}", limit=settings.rate_limit_ai_per_min)
     if not settings.sarvam_configured:
         raise ApiAppError(
@@ -175,11 +201,50 @@ async def stt_boundary(
             ),
             status_code=501,
         )
-    raise ApiAppError(
-        code="AUDIO_UPLOAD_REQUIRED",
-        message="Send multipart audio file once live Saaras smoke testing is enabled.",
-        status_code=400,
+    mime = (file.content_type or "audio/wav").split(";")[0].strip().lower()
+    if mime not in _ALLOWED_AUDIO_MIMES:
+        raise ApiAppError(
+            code="UNSUPPORTED_MEDIA_TYPE",
+            message=f"Unsupported audio MIME type '{mime}'.",
+            status_code=400,
+        )
+    audio_bytes = await file.read(_MAX_STT_AUDIO_BYTES + 1)
+    if not audio_bytes:
+        raise ApiAppError(
+            code="EMPTY_AUDIO_UPLOAD",
+            message="Uploaded audio file is empty.",
+            status_code=400,
+        )
+    if len(audio_bytes) > _MAX_STT_AUDIO_BYTES:
+        raise ApiAppError(
+            code="FILE_TOO_LARGE",
+            message="Audio upload exceeds the 10 MiB limit.",
+            status_code=413,
+        )
+    term_list = [t.strip() for t in (keyterms or "").split(",") if t.strip()][:50] or None
+    sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
+    res = await sarvam.transcribe(
+        audio_bytes,
+        filename=file.filename or "audio.wav",
+        mime_type=mime,
+        language_code=language,
+        mode=mode,
+        keyterms=term_list,
     )
+    if settings.db_configured or settings.postgrest_configured:
+        gw = DataGateway(settings)
+        await record_provider_usage(
+            gw,
+            user,
+            provider=str(res.get("provider", "saaras:v4")),
+            model_name=str(res.get("provider", "saaras:v4")),
+            capability="stt",
+            status="succeeded",
+            input_units=len(audio_bytes),
+            output_units=len(str(res.get("transcript", ""))),
+            request_id=str(res["requestId"]) if res.get("requestId") else None,
+        )
+    return {**res, "configured": True}
 
 
 @router.post("/assistant/tts")
@@ -192,12 +257,26 @@ async def tts_boundary(
     if not settings.sarvam_configured:
         return {"configured": False, "fallback": True, "provider": "browser-speech-synthesis"}
     sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
-    return await sarvam.synthesize(
+    res = await sarvam.synthesize(
         text=payload.text,
         language_code=payload.language,
         pace=payload.pace,
         speaker=payload.speaker,
     )
+    if settings.db_configured or settings.postgrest_configured:
+        gw = DataGateway(settings)
+        await record_provider_usage(
+            gw,
+            user,
+            provider=str(res.get("provider", "bulbul:v4-flash")),
+            model_name=str(res.get("provider", "bulbul:v4-flash")),
+            capability="tts",
+            status="succeeded",
+            input_units=len(payload.text),
+            output_units=len(str(res.get("audioBase64", ""))),
+            request_id=str(res["requestId"]) if res.get("requestId") else None,
+        )
+    return res
 
 
 @router.post("/assistant/translate")
@@ -214,9 +293,24 @@ async def translate_boundary(
             status_code=501,
         )
     sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
-    return await sarvam.translate(
+    res = await sarvam.translate(
         text=payload.text,
         source_language=payload.source_language,
         target_language=payload.target_language,
         mode=payload.mode,
+        model=payload.model,
     )
+    if settings.db_configured or settings.postgrest_configured:
+        gw = DataGateway(settings)
+        await record_provider_usage(
+            gw,
+            user,
+            provider=str(res.get("provider", payload.model)),
+            model_name=str(res.get("provider", payload.model)),
+            capability="translate",
+            status="succeeded",
+            input_units=len(payload.text),
+            output_units=len(str(res.get("translatedText", ""))),
+            request_id=str(res["requestId"]) if res.get("requestId") else None,
+        )
+    return {**res, "configured": True}

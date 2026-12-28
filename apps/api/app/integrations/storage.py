@@ -131,3 +131,49 @@ class PrivateStorageAdapter:
         if isinstance(signed_path, str) and signed_path.startswith("/"):
             return f"{self._settings.storage_url}{signed_path}"
         return None
+
+    async def create_signed_download_url(
+        self,
+        bucket: str,
+        storage_key: str,
+        *,
+        expires_in_seconds: int = 300,
+    ) -> str | None:
+        if not self._settings.storage_signing_configured:
+            return None
+        ttl = max(60, min(3600, expires_in_seconds))
+        url = f"{self._settings.storage_url}/object/sign/{bucket}/{storage_key}"
+        headers = {
+            "apikey": self._settings.supabase_service_role_key,
+            "Authorization": f"Bearer {self._settings.supabase_service_role_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
+                resp = await client.post(url, headers=headers, json={"expiresIn": ttl})
+        except httpx.TimeoutException as exc:
+            raise ApiAppError(
+                code="STORAGE_TIMEOUT",
+                message="Storage download signing timed out.",
+                status_code=504,
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise ApiAppError(
+                code="STORAGE_UNREACHABLE",
+                message="Could not reach Supabase Storage.",
+                status_code=502,
+                retryable=True,
+            ) from exc
+        if resp.status_code >= 400:
+            raise ApiAppError(
+                code="STORAGE_SIGN_FAILED",
+                message="Could not generate a signed download URL right now.",
+                status_code=502,
+                retryable=True,
+            )
+        data: dict[str, Any] = resp.json()
+        signed_path = data.get("signedURL") or data.get("signedUrl") or data.get("url")
+        if isinstance(signed_path, str) and signed_path.startswith("/"):
+            return f"{self._settings.storage_url}{signed_path}"
+        return None

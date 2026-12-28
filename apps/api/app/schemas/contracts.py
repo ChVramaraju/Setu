@@ -126,6 +126,8 @@ class CreateStoryRequest(CamelModel):
 class ScamAnalysisRequest(CamelModel):
     text: str | None = Field(default=None, max_length=8000)
     url: str | None = Field(default=None, max_length=1000)
+    sender: str | None = Field(default=None, max_length=120)
+    channel: Literal["sms", "phone", "email", "web", "unknown"] = "unknown"
     screenshot_file_name: str | None = Field(
         default=None, max_length=255, alias="screenshotFileName"
     )
@@ -136,6 +138,7 @@ class ScamAnalysisResponse(CamelModel):
     risk_category: Literal[
         "low_risk", "needs_attention", "high_risk", "unable_to_determine"
     ] = Field(alias="riskCategory")
+    confidence: float = Field(default=0.6, ge=0.0, le=1.0)
     indicators: list[str]
     explanation: str
     safe_next_steps: list[str] = Field(alias="safeNextSteps")
@@ -191,11 +194,18 @@ class PrivacyPreferencesRequest(CamelModel):
     )
 
 
+class AssistantChatTurn(CamelModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
 class AssistantChatRequest(CamelModel):
     session_id: str | None = Field(default=None, alias="sessionId")
     message: str = Field(min_length=1, max_length=4000)
     language: SupportedLocale = "en-IN"
     family_id: str | None = Field(default=None, alias="familyId")
+    active_route: str | None = Field(default=None, max_length=120, alias="activeRoute")
+    history: list[AssistantChatTurn] = Field(default_factory=list, max_length=12)
 
 
 class VoiceSessionCreateRequest(CamelModel):
@@ -224,10 +234,13 @@ class AssistantTtsRequest(CamelModel):
 
 
 class AssistantTranslateRequest(CamelModel):
-    text: str = Field(min_length=1, max_length=1000)
+    text: str = Field(min_length=1, max_length=8000)
     source_language: SupportedLocale = Field(alias="sourceLanguage")
     target_language: SupportedLocale = Field(alias="targetLanguage")
-    mode: Literal["formal", "colloquial", "code-mixed"] = "formal"
+    mode: Literal[
+        "formal", "modern-colloquial", "classic-colloquial", "code-mixed", "colloquial"
+    ] = "formal"
+    model: Literal["mayura:v1", "sarvam-translate:v1"] = "mayura:v1"
 
 
 class DeletionRequestBody(CamelModel):
@@ -329,6 +342,11 @@ class DocumentExtractLocalRequest(CamelModel):
 
 class DocumentQuestionRequest(CamelModel):
     question: str = Field(min_length=1, max_length=1000)
+
+
+class DocumentCompareRequest(CamelModel):
+    document_a_id: str = Field(alias="documentAId")
+    document_b_id: str = Field(alias="documentBId")
 
 
 class CreateRelationshipRequest(CamelModel):
