@@ -193,7 +193,12 @@ export interface DocumentRecord {
   plainSummary: string;
   questionsForPro: string[];
   visibility: "private" | "family";
-  sourceLabel: "sarvam-105b" | "local-extraction" | "local-pdf-text" | "ocr-required";
+  sourceLabel:
+    | "sarvam-105b"
+    | "local-extraction"
+    | "local-pdf-text"
+    | "windows-local-ocr"
+    | "ocr-required";
   createdAt: string;
 }
 

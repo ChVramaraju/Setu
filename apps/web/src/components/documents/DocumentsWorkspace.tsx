@@ -123,7 +123,10 @@ export function DocumentsWorkspace() {
           ? res.data.questionsForProfessional.map(String)
           : [],
         sourceLabel:
-          srcRaw === "sarvam-105b" || srcRaw === "local-pdf-text" || srcRaw === "ocr-required"
+          srcRaw === "sarvam-105b" ||
+          srcRaw === "local-pdf-text" ||
+          srcRaw === "windows-local-ocr" ||
+          srcRaw === "ocr-required"
             ? srcRaw
             : "local-extraction",
         summaryLanguage: summaryLang,
@@ -319,7 +322,7 @@ export function DocumentsWorkspace() {
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-[0.68rem] text-[#F3E7D4]/52">
-            Digital PDF &amp; text extraction runs via pypdf when authenticated; scanned images await Sarvam Vision OCR.
+            Digital PDF &amp; text via pypdf; English images via offline Windows OCR (multilingual scans use Sarvam Vision OCR when enabled).
           </p>
           <button
             type="submit"

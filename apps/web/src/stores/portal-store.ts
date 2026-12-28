@@ -1293,11 +1293,13 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
   },
 
   runScamCheck: (submittedText, imagePreviewName, submittedUrl, meta) => {
-    const combined = [submittedText, submittedUrl].filter(Boolean).join(" ").trim();
+    const safePreview = submittedText.replace(/\b\d{4,}\b/g, "[REDACTED]");
+    const combined = [safePreview, submittedUrl].filter(Boolean).join(" ").trim();
     const result = analyzeSuspiciousContent(combined, imagePreviewName);
     const record: ScamCheckRecord = {
       id: uid("scm"),
       ...result,
+      submittedText: safePreview,
       submittedUrl: submittedUrl?.trim() || undefined,
       sender: meta?.sender?.trim() || undefined,
       channel: meta?.channel ?? "unknown",
@@ -1316,6 +1318,15 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
           const serverId = typeof res.data?.id === "string" ? res.data.id : null;
           const serverConf = typeof res.data?.confidence === "number" ? res.data.confidence : undefined;
           const serverRisk = res.data?.riskCategory;
+          const serverSrc = res.data?.analysisSource;
+          const serverExplanation =
+            typeof res.data?.explanation === "string" ? res.data.explanation : undefined;
+          const serverIndicators = Array.isArray(res.data?.indicators)
+            ? res.data.indicators.filter((x): x is string => typeof x === "string")
+            : undefined;
+          const serverSteps = Array.isArray(res.data?.safeNextSteps)
+            ? res.data.safeNextSteps.filter((x): x is string => typeof x === "string")
+            : undefined;
           const mappedRisk =
             serverRisk === "high_risk"
               ? "high"
@@ -1332,6 +1343,10 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
                     id: serverId ?? sc.id,
                     riskLevel: mappedRisk,
                     confidence: serverConf ?? sc.confidence,
+                    analysisSource: serverSrc === "sarvam-105b" ? "sarvam-105b" : sc.analysisSource,
+                    explanation: serverExplanation ?? sc.explanation,
+                    indicators: serverIndicators ?? sc.indicators,
+                    safeNextSteps: serverSteps ?? sc.safeNextSteps,
                   }
                 : sc,
             ),

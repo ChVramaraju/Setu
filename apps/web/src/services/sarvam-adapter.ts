@@ -85,6 +85,7 @@ export async function requestSarvamChat(
         content: h.text,
       })),
     },
+    timeoutMs: 42_000,
     signal,
   });
 
@@ -125,6 +126,7 @@ export async function requestSarvamTts(
   return setuApiRequest<SarvamTtsProxyResult>("/api/v1/assistant/tts", {
     method: "POST",
     body: { text, language },
+    timeoutMs: 42_000,
     signal,
   });
 }

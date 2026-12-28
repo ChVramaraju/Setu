@@ -208,14 +208,21 @@ export function StoryWorldWorkspace() {
       setError("Explicit narrator consent is required before saving a StoryWorld project.");
       return;
     }
-    if (!title.trim() || !originalTranscript.trim()) return;
+    if (!title.trim()) {
+      setError("Please enter a story title.");
+      return;
+    }
+    if (!originalTranscript.trim()) {
+      setError("Please enter the original spoken words or transcript.");
+      return;
+    }
     addStoryProject({
       title,
       narratorName: narratorName.trim() || settings.displayName || "Family Elder",
       originalLanguage: language,
       originalAudioUrl: audioDataUrl,
       originalTranscript,
-      englishTranslation: englishTranslation.trim() || originalTranscript.trim(),
+      englishTranslation: englishTranslation.trim(),
       consentRecorded: true,
       visibility,
     });
@@ -225,6 +232,7 @@ export function StoryWorldWorkspace() {
     setEnglishTranslation("");
     setAudioDataUrl(undefined);
     setError(null);
+    showToast("Draft storybook created.", "success");
   };
 
   const currentScene = activeStory?.scenes[sceneIndex] ?? null;
@@ -265,7 +273,7 @@ export function StoryWorldWorkspace() {
       </div>
 
       {/* Consent-Gated Recorder & Story Creator */}
-      <form onSubmit={handleSubmit} className="portal-surface-elevated rounded-3xl p-6 space-y-4">
+      <form noValidate onSubmit={handleSubmit} className="portal-surface-elevated rounded-3xl p-6 space-y-4">
         <h2 className="font-[family-name:var(--font-display)] text-2xl font-medium text-[#F3E7D4]">
           Capture a new story
         </h2>
@@ -358,7 +366,11 @@ export function StoryWorldWorkspace() {
         />
 
         {audioDataUrl && <audio controls src={audioDataUrl} className="h-9 w-full max-w-md" />}
-        {error && <p className="text-xs text-[#C87958]">{error}</p>}
+        {error && (
+          <p role="alert" className="text-xs font-medium text-[#F5B09A]">
+            {error}
+          </p>
+        )}
 
         <div className="flex flex-wrap gap-2.5">
           <button
@@ -444,7 +456,7 @@ export function StoryWorldWorkspace() {
                     </button>
                   </div>
                   <p className="text-xs leading-relaxed text-[#F3E7D4]/78">{st.originalTranscript}</p>
-                  {st.englishTranslation !== st.originalTranscript && (
+                  {st.englishTranslation && st.englishTranslation !== st.originalTranscript && (
                     <p className="border-l-2 border-[#D6A45F]/45 pl-3 text-xs italic text-[#F3E7D4]/68">
                       {st.englishTranslation}
                     </p>

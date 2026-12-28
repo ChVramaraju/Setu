@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -38,11 +38,28 @@ export function SafetyWorkspace() {
   const [senderInput, setSenderInput] = useState("");
   const [channelInput, setChannelInput] = useState<"sms" | "phone" | "email" | "web" | "unknown">("unknown");
   const [imageName, setImageName] = useState<string | undefined>();
+  const [sarvamLive, setSarvamLive] = useState<boolean | null>(null);
   const [pendingShare, setPendingShare] = useState<{
     checkId: string;
     memberName: string;
     memberUserId?: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (demoMode) return;
+    let cancelled = false;
+    fetch("/api/v1/system/capabilities", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { providers?: { sarvam?: boolean } } | null) => {
+        if (!cancelled && d?.providers) setSarvamLive(Boolean(d.providers.sarvam));
+      })
+      .catch(() => {
+        if (!cancelled) setSarvamLive(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode]);
 
   const trustedMembers = members.filter((m) => m.shareSafetyAlerts && !m.isCurrentUser);
 
@@ -187,7 +204,9 @@ export function SafetyWorkspace() {
         <p className="text-[0.68rem] text-[#F3E7D4]/52">
           {demoMode
             ? "Illustrative demo analysis · deterministic local checklist (no external AI model called)."
-            : "Source: local-heuristic checklist · live Sarvam 105B contextual reasoning activates once API credentials are configured."}
+            : sarvamLive
+              ? "Live Sarvam 105B contextual reasoning active — OTPs, PINs & long digits are redacted before analysis and storage."
+              : "Source: local-heuristic checklist · live Sarvam 105B contextual reasoning activates once API credentials are configured."}
         </p>
       </form>
 

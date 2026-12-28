@@ -111,7 +111,7 @@ async function proxyToFastApi(
       headers: buildHeaders(token),
       body: rawBody && rawBody.byteLength > 0 ? rawBody : undefined,
       cache: "no-store",
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]),
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(45_000)]),
     });
 
   try {

@@ -246,13 +246,13 @@ function mapStory(row: Row): StoryProject {
           { key: "audio_received", label: "Audio received", status: "awaiting_backend" },
           {
             key: "speech_transcription",
-            label: "Text transcript saved (Saaras STT awaiting key)",
+            label: "Speech transcription (Saaras)",
             status: transcript ? "pending" : "awaiting_backend",
           },
           {
             key: "language_translation",
-            label: "Translation (Mayura awaiting key)",
-            status: translation ? "pending" : "awaiting_backend",
+            label: "Language translation (Mayura)",
+            status: translation && translation !== transcript ? "pending" : "awaiting_backend",
           },
           { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
           { key: "scene_generation", label: "Scene generation (motion-illustrated)", status: "awaiting_backend" },
@@ -302,7 +302,10 @@ function mapDocument(row: Row): DocumentRecord {
     : null);
   const srcRaw = ext ? str(ext.source, "local-extraction") : "local-extraction";
   const sourceLabel: DocumentRecord["sourceLabel"] =
-    srcRaw === "sarvam-105b" || srcRaw === "local-pdf-text" || srcRaw === "ocr-required"
+    srcRaw === "sarvam-105b" ||
+    srcRaw === "local-pdf-text" ||
+    srcRaw === "windows-local-ocr" ||
+    srcRaw === "ocr-required"
       ? srcRaw
       : "local-extraction";
   return {
@@ -675,7 +678,11 @@ export async function remoteAnalyzeSafety(payload: {
   channel?: "sms" | "phone" | "email" | "web" | "unknown";
   language?: SupportedLocale;
 }) {
-  return setuApiRequest<Row>("/api/v1/safety/analyze", { method: "POST", body: payload });
+  return setuApiRequest<Row>("/api/v1/safety/analyze", {
+    method: "POST",
+    body: payload,
+    timeoutMs: 42_000,
+  });
 }
 
 export async function remoteShareSafetyAnalysis(
@@ -691,6 +698,7 @@ export async function remoteShareSafetyAnalysis(
 export async function remoteProcessStory(familyId: string, storyId: string) {
   return setuApiRequest<Row>(`/api/v1/families/${familyId}/stories/${storyId}/process`, {
     method: "POST",
+    timeoutMs: 42_000,
   });
 }
 
@@ -741,6 +749,7 @@ export async function remoteAskDocument(docId: string, question: string) {
   return setuApiRequest<Row>(`/api/v1/documents/${docId}/ask`, {
     method: "POST",
     body: { question },
+    timeoutMs: 42_000,
   });
 }
 
