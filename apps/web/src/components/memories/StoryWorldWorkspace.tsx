@@ -30,6 +30,7 @@ import {
   mapStoryScenes,
   mapStoryStep,
   mapStorySteps,
+  remoteGetStoryNarrationAudio,
   remoteListStories,
   remoteProcessStory,
   remoteRetryStoryStep,
@@ -67,12 +68,148 @@ export function StoryWorldWorkspace() {
   const [captionLang, setCaptionLang] = useState<"translated" | "original">("translated");
   const [autoPlay, setAutoPlay] = useState(false);
   const [narrateSpeech, setNarrateSpeech] = useState(false);
+  const [narrationUrl, setNarrationUrl] = useState<string | null>(null);
+  const [narrationState, setNarrationState] = useState<
+    "idle" | "loading" | "playing" | "paused" | "error" | "missing"
+  >("idle");
+  const [narrationError, setNarrationError] = useState<string | null>(null);
+  const [narrationProvider, setNarrationProvider] = useState<string | null>(null);
   const [processingId, setProcessingId] = useState<string | null>(null);
   const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const [creatingStory, setCreatingStory] = useState(false);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const narrationAudioRef = useRef<HTMLAudioElement | null>(null);
+  const narrationRetriedOnceRef = useRef(false);
+  const pendingAutoPlayAudioRef = useRef(false);
+
+  const storyHasPersistedNarration = (st: StoryProject | null) =>
+    Boolean(st?.scenes.some((sc) => Boolean(sc.narrationAudioKey)));
+
+  const stopAllAudio = () => {
+    pendingAutoPlayAudioRef.current = false;
+    if (narrationAudioRef.current) {
+      narrationAudioRef.current.pause();
+      narrationAudioRef.current.currentTime = 0;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setNarrateSpeech(false);
+    setNarrationState((prev) => (prev === "playing" || prev === "paused" ? "idle" : prev));
+  };
+
+  const fetchNarrationAudio = async (storyId: string, autoStart = false): Promise<boolean> => {
+    setNarrationState("loading");
+    setNarrationError(null);
+    pendingAutoPlayAudioRef.current = autoStart;
+    const res = await remoteGetStoryNarrationAudio(storyId);
+    if (!res.ok || !res.data?.signedUrl) {
+      pendingAutoPlayAudioRef.current = false;
+      if (res.error?.status === 404 || res.error?.code === "NARRATION_NOT_FOUND") {
+        setNarrationUrl(null);
+        setNarrationState("missing");
+        setNarrationError(null);
+        return false;
+      }
+      setNarrationUrl(null);
+      setNarrationState("error");
+      setNarrationError(res.error?.message || "Could not load generated narration audio.");
+      return false;
+    }
+    setNarrationProvider(res.data.provider || "bulbul:v4-flash");
+    setNarrationUrl(res.data.signedUrl);
+    if (autoStart && narrationAudioRef.current) {
+      narrationAudioRef.current.src = res.data.signedUrl;
+      narrationAudioRef.current.load();
+      try {
+        await narrationAudioRef.current.play();
+        setNarrationState("playing");
+        pendingAutoPlayAudioRef.current = false;
+      } catch {
+        setNarrationState("paused");
+      }
+    } else if (!autoStart) {
+      setNarrationState("paused");
+    }
+    return true;
+  };
+
+  const handlePlayNarration = async () => {
+    if (!activeStory) return;
+    if (demoMode || !remoteSyncActive || !storyHasPersistedNarration(activeStory)) {
+      setNarrationState("missing");
+      return;
+    }
+    if (narrationUrl && narrationAudioRef.current) {
+      try {
+        await narrationAudioRef.current.play();
+        setNarrationState("playing");
+      } catch {
+        narrationRetriedOnceRef.current = false;
+        await fetchNarrationAudio(activeStory.id, true);
+      }
+      return;
+    }
+    narrationRetriedOnceRef.current = false;
+    await fetchNarrationAudio(activeStory.id, true);
+  };
+
+  const handlePauseNarration = () => {
+    pendingAutoPlayAudioRef.current = false;
+    narrationAudioRef.current?.pause();
+    setNarrationState("paused");
+  };
+
+  const handleStopNarration = () => {
+    pendingAutoPlayAudioRef.current = false;
+    if (narrationAudioRef.current) {
+      narrationAudioRef.current.pause();
+      narrationAudioRef.current.currentTime = 0;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setNarrateSpeech(false);
+    setNarrationState(narrationUrl ? "paused" : storyHasPersistedNarration(activeStory) ? "idle" : "missing");
+  };
+
+  const closeViewer = () => {
+    setAutoPlay(false);
+    stopAllAudio();
+    setNarrationUrl(null);
+    setNarrationError(null);
+    setNarrationProvider(null);
+    narrationRetriedOnceRef.current = false;
+    setActiveStory(null);
+  };
+
+  useEffect(() => {
+    if (!activeStory) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setAutoPlay(false);
+        pendingAutoPlayAudioRef.current = false;
+        if (narrationAudioRef.current) {
+          narrationAudioRef.current.pause();
+          narrationAudioRef.current.currentTime = 0;
+        }
+        if (typeof window !== "undefined" && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+        }
+        setNarrateSpeech(false);
+        setNarrationUrl(null);
+        setNarrationError(null);
+        setNarrationProvider(null);
+        narrationRetriedOnceRef.current = false;
+        setActiveStory(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeStory]);
 
   useEffect(() => {
     if (!activeStory || !autoPlay) return;
@@ -85,7 +222,9 @@ export function StoryWorldWorkspace() {
   }, [activeStory, autoPlay]);
 
   useEffect(() => {
+    // Only use browser SpeechSynthesis when no real persisted Bulbul narration exists.
     if (!activeStory || !narrateSpeech || typeof window === "undefined") return;
+    if (!demoMode && remoteSyncActive && storyHasPersistedNarration(activeStory)) return;
     const sc = activeStory.scenes[sceneIndex];
     if (!sc || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
@@ -96,7 +235,7 @@ export function StoryWorldWorkspace() {
     utter.rate = 0.94;
     window.speechSynthesis.speak(utter);
     return () => window.speechSynthesis.cancel();
-  }, [activeStory, sceneIndex, narrateSpeech, captionLang]);
+  }, [activeStory, sceneIndex, narrateSpeech, captionLang, demoMode, remoteSyncActive]);
 
   const handleProcessStory = async (st: StoryProject) => {
     if (demoMode || !remoteSyncActive || !family?.id) {
@@ -186,6 +325,20 @@ export function StoryWorldWorkspace() {
     const mappedStep = mapStoryStep(res.data.step);
     if (mappedStep) {
       updateStoryProcessingStep(storyId, mappedStep);
+      const storageKey =
+        typeof res.data.storageKey === "string" && res.data.storageKey ? res.data.storageKey : null;
+      const sceneId = typeof res.data.sceneId === "string" ? res.data.sceneId : null;
+      if (stepKey === "narration_generation" && res.data.persisted === true && storageKey) {
+        const target = stories.find((item) => item.id === storyId);
+        if (target && target.scenes.length > 0) {
+          const nextScenes = target.scenes.map((sc, idx) =>
+            (sceneId ? sc.id === sceneId : idx === 0)
+              ? { ...sc, narrationAudioKey: storageKey }
+              : sc,
+          );
+          reconcileStory(storyId, { scenes: nextScenes });
+        }
+      }
       showToast(
         `Step "${mappedStep.label}" updated to ${mappedStep.status.replace(/_/g, " ")}.`,
         "success",
@@ -581,6 +734,17 @@ export function StoryWorldWorkspace() {
                           setActiveStory(st);
                           setSceneIndex(0);
                           setAutoPlay(true);
+                          setNarrateSpeech(false);
+                          setNarrationError(null);
+                          setNarrationProvider(null);
+                          narrationRetriedOnceRef.current = false;
+                          if (!demoMode && remoteSyncActive && storyHasPersistedNarration(st)) {
+                            setNarrationUrl(null);
+                            void fetchNarrationAudio(st.id, false);
+                          } else {
+                            setNarrationUrl(null);
+                            setNarrationState("missing");
+                          }
                         }}
                         className="landing-cta-gold min-h-9 px-4 text-xs"
                       >
@@ -642,14 +806,7 @@ export function StoryWorldWorkspace() {
               )}
               <button
                 type="button"
-                onClick={() => {
-                  setAutoPlay(false);
-                  setNarrateSpeech(false);
-                  if (typeof window !== "undefined" && "speechSynthesis" in window) {
-                    window.speechSynthesis.cancel();
-                  }
-                  setActiveStory(null);
-                }}
+                onClick={closeViewer}
                 className="absolute top-4 right-4 rounded-full border border-[#D6A45F]/40 bg-[#081522]/82 px-3 py-1 text-xs text-[#F3E7D4]"
               >
                 Close
@@ -665,6 +822,108 @@ export function StoryWorldWorkspace() {
                       : currentScene.caption}
                   </p>
                 </div>
+              )}
+            </div>
+            {/* Real Persisted Bulbul WAV Narration Controls */}
+            <div className="border-t border-[#D6A45F]/16 bg-[#081522]/55 px-6 py-3">
+              {!demoMode && remoteSyncActive && storyHasPersistedNarration(activeStory) ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <audio
+                    ref={narrationAudioRef}
+                    src={narrationUrl ?? undefined}
+                    preload="metadata"
+                    aria-label="Generated story narration"
+                    className="hidden"
+                    onPlay={() => setNarrationState("playing")}
+                    onPause={() => {
+                      setNarrationState((prev) => (prev === "playing" ? "paused" : prev));
+                    }}
+                    onEnded={() => setNarrationState("paused")}
+                    onCanPlay={() => {
+                      if (pendingAutoPlayAudioRef.current && narrationAudioRef.current) {
+                        pendingAutoPlayAudioRef.current = false;
+                        void narrationAudioRef.current.play().catch(() => setNarrationState("paused"));
+                      }
+                    }}
+                    onError={() => {
+                      if (!narrationRetriedOnceRef.current && activeStory) {
+                        narrationRetriedOnceRef.current = true;
+                        void fetchNarrationAudio(activeStory.id, true);
+                        return;
+                      }
+                      pendingAutoPlayAudioRef.current = false;
+                      setNarrationState("error");
+                      setNarrationError("Narration audio link expired or could not play.");
+                    }}
+                  />
+                  <div className="flex items-center gap-2 text-[#F3E7D4]/85">
+                    <Volume2 className="h-3.5 w-3.5 text-[#F4D69A]" aria-hidden="true" />
+                    <span data-testid="narration-status">
+                      {narrationState === "loading" && "Loading Bulbul narration..."}
+                      {narrationState === "playing" &&
+                        `Playing narration (${narrationProvider || "bulbul:v4-flash"})`}
+                      {narrationState === "paused" &&
+                        `Narration ready (${narrationProvider || "bulbul:v4-flash"})`}
+                      {narrationState === "idle" &&
+                        `Generated narration available (${narrationProvider || "bulbul:v4-flash"})`}
+                      {narrationState === "error" && (narrationError || "Narration playback failed.")}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {narrationState === "playing" ? (
+                      <button
+                        type="button"
+                        onClick={handlePauseNarration}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-full border border-[#F4D69A]/50 bg-[#D6A45F]/18 px-3 text-[0.7rem] text-[#F4D69A]"
+                      >
+                        <Pause className="h-3 w-3" aria-hidden="true" />
+                        Pause narration
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={narrationState === "loading"}
+                        onClick={() => void handlePlayNarration()}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-full border border-[#F4D69A]/50 bg-[#D6A45F]/18 px-3 text-[0.7rem] text-[#F4D69A] disabled:opacity-50"
+                      >
+                        <Play className="h-3 w-3" aria-hidden="true" />
+                        {narrationState === "loading"
+                          ? "Loading..."
+                          : narrationUrl && narrationState === "paused"
+                            ? "Resume narration"
+                            : "Play narration"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={narrationState === "loading" || (!narrationUrl && narrationState !== "playing")}
+                      onClick={handleStopNarration}
+                      className="inline-flex min-h-8 items-center gap-1 rounded-full border border-[#D6A45F]/28 px-3 text-[0.7rem] text-[#F3E7D4]/80 hover:border-[#F4D69A] disabled:opacity-40"
+                    >
+                      <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+                      Stop
+                    </button>
+                    {narrationState === "error" && activeStory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          narrationRetriedOnceRef.current = false;
+                          void fetchNarrationAudio(activeStory.id, true);
+                        }}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-full border border-[#C87958]/45 px-3 text-[0.7rem] text-[#F5B09A]"
+                      >
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                        Retry audio
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <p data-testid="narration-status" className="flex items-center gap-1.5 text-[0.7rem] text-[#F3E7D4]/62">
+                  <VolumeX className="h-3.5 w-3.5 text-[#C87958]" aria-hidden="true" />
+                  No generated Bulbul narration saved yet — motion-illustrated fallback active.
+                  {!demoMode && remoteSyncActive && " Use Retry Narration generation (Bulbul) to generate audio."}
+                </p>
               )}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-4">
@@ -692,15 +951,31 @@ export function StoryWorldWorkspace() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setNarrateSpeech((v) => !v)}
+                  onClick={() => {
+                    if (!demoMode && remoteSyncActive && storyHasPersistedNarration(activeStory)) {
+                      if (narrationState === "playing") {
+                        handlePauseNarration();
+                      } else {
+                        void handlePlayNarration();
+                      }
+                      return;
+                    }
+                    setNarrateSpeech((v) => !v);
+                  }}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[0.7rem] ${
-                    narrateSpeech
+                    narrateSpeech || narrationState === "playing"
                       ? "border-[#F4D69A]/50 bg-[#D6A45F]/18 text-[#F4D69A]"
                       : "border-[#D6A45F]/24 text-[#F3E7D4]/65"
                   }`}
                 >
-                  {narrateSpeech ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
-                  Read aloud
+                  {narrateSpeech || narrationState === "playing" ? (
+                    <Volume2 className="h-3 w-3" />
+                  ) : (
+                    <VolumeX className="h-3 w-3" />
+                  )}
+                  {!demoMode && remoteSyncActive && storyHasPersistedNarration(activeStory)
+                    ? "Read aloud (Bulbul)"
+                    : "Read aloud (browser)"}
                 </button>
                 <button
                   type="button"

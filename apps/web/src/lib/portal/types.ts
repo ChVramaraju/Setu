@@ -127,6 +127,7 @@ export interface StoryScene {
   title: string;
   caption: string;
   imageUrl: string;
+  narrationAudioKey?: string;
   aiLabelled: boolean;
 }
 

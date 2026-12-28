@@ -317,4 +317,127 @@ describe("StoryWorldWorkspace state sync & auth-mode isolation", () => {
     expect(window.localStorage.getItem("setu_demo_state_v1")).toContain("Demo Local Story");
     expect(window.localStorage.getItem("setu_portal_state_v1")).toBeNull();
   });
+
+  it("loads persisted Bulbul narration, handles expired URL with 1 bounded retry, and closes on Escape", async () => {
+    resetStore("production", true);
+    usePortalStore.setState({
+      stories: [
+        {
+          id: "story-wav-1",
+          familyId: "fam-e2e-1",
+          title: "Telugu Audio Tale",
+          narratorName: "Elder",
+          originalLanguage: "te-IN",
+          originalTranscript: "మనం ఇంట్లో కథలు చెప్పుకున్నాం.",
+          englishTranslation: "We shared stories at home.",
+          summary: "We shared stories at home.",
+          scenes: [
+            {
+              id: "sc-1",
+              title: "Opening",
+              caption: "We shared stories at home.",
+              imageUrl: "/images/landing/storyworld-grandmother.jpg",
+              narrationAudioKey: "fam-e2e-1/u-test/story-wav-1-narration.wav",
+              aiLabelled: true,
+            },
+          ],
+          consentRecorded: true,
+          storyboardApproved: false,
+          visibility: "family",
+          createdAt: "2026-12-28T17:15:00Z",
+        },
+      ],
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResp({
+          storyId: "story-wav-1",
+          signedUrl: "https://example.invalid/signed-expired.wav",
+          mimeType: "audio/wav",
+          provider: "bulbul:v4-flash",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResp({
+          storyId: "story-wav-1",
+          signedUrl: "https://example.invalid/signed-fresh.wav",
+          mimeType: "audio/wav",
+          provider: "bulbul:v4-flash",
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+
+    renderStoryWorld();
+    fireEvent.click(screen.getByRole("button", { name: "Play storybook" }));
+
+    expect(await screen.findByText(/narration ready \(bulbul:v4-flash\)/i)).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/stories/story-wav-1/narration-audio",
+      expect.anything(),
+    );
+
+    // Simulate expired URL error -> triggers exactly ONE automatic refresh
+    const audioEl = screen.getByLabelText("Generated story narration") as HTMLAudioElement;
+    fireEvent.error(audioEl);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // Second error must NOT loop forever; surfaces error + Retry audio button
+    fireEvent.error(audioEl);
+    expect(await screen.findByRole("button", { name: "Retry audio" })).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Play & Stop invoke real HTMLMediaElement methods
+    fireEvent.click(screen.getByRole("button", { name: /play narration/i }));
+    await waitFor(() => expect(playSpy).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(pauseSpy).toHaveBeenCalled();
+
+    // Escape closes the dialog cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("shows honest fallback and makes zero narration-audio requests when no narration is saved", async () => {
+    resetStore("production", true);
+    usePortalStore.setState({
+      stories: [
+        {
+          id: "story-no-wav",
+          familyId: "fam-e2e-1",
+          title: "Silent Draft",
+          narratorName: "Elder",
+          originalLanguage: "en-IN",
+          originalTranscript: "A quiet evening.",
+          englishTranslation: "",
+          summary: "A quiet evening.",
+          scenes: [
+            {
+              id: "sc-s1",
+              title: "Opening",
+              caption: "A quiet evening.",
+              imageUrl: "/images/landing/storyworld-grandmother.jpg",
+              aiLabelled: true,
+            },
+          ],
+          consentRecorded: true,
+          storyboardApproved: false,
+          visibility: "family",
+          createdAt: "2026-12-28T17:15:00Z",
+        },
+      ],
+    });
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+
+    renderStoryWorld();
+    fireEvent.click(screen.getByRole("button", { name: "Play storybook" }));
+    expect(screen.getByText(/no generated bulbul narration saved yet/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /read aloud \(browser\)/i })).toBeTruthy();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

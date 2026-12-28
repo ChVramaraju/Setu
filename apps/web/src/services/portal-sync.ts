@@ -232,6 +232,7 @@ export function mapStoryScenes(rawScenes: unknown): StoryProject["scenes"] {
     title: str(sc.title, `Scene ${idx + 1}`),
     caption: str(sc.caption),
     imageUrl: str(sc.image_storage_key, "/images/landing/storyworld-grandmother.jpg"),
+    narrationAudioKey: optStr(sc.narration_audio_key),
     aiLabelled: bool(sc.ai_labelled, true),
   }));
 }
@@ -754,7 +755,21 @@ export async function remoteProcessStory(familyId: string, storyId: string) {
 export async function remoteRetryStoryStep(storyId: string, stepKey: string) {
   return setuApiRequest<Row>(`/api/v1/stories/${storyId}/jobs/${stepKey}/retry`, {
     method: "POST",
+    timeoutMs: 42_000,
   });
+}
+
+export async function remoteGetStoryNarrationAudio(storyId: string) {
+  return setuApiRequest<{
+    storyId?: string;
+    bucket?: string;
+    storageKey?: string;
+    signedUrl?: string;
+    mimeType?: string;
+    provider?: string;
+    language?: string;
+    expiresInSeconds?: number;
+  }>(`/api/v1/stories/${storyId}/narration-audio`);
 }
 
 export async function remoteExtractDocumentFile(formData: FormData) {
