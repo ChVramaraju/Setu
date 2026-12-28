@@ -1,3 +1,6 @@
+import base64
+import uuid
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
@@ -6,9 +9,14 @@ from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiAppError
 from app.core.logging import get_logger
-from app.domain.storyworld import build_faithful_storyboard_draft, initial_story_steps
+from app.domain.storyworld import (
+    STORYWORLD_PIPELINE_STEPS,
+    build_faithful_storyboard_draft,
+    initial_story_steps,
+)
 from app.integrations.jobs import JobDispatcher
-from app.integrations.sarvam import SarvamProvider
+from app.integrations.sarvam import BULBUL_MODEL, SarvamProvider
+from app.integrations.storage import PrivateStorageAdapter, build_private_storage_key
 from app.repositories.base import clamp_limit, parse_uuid
 from app.repositories.data_gateway import DataGateway
 from app.schemas.contracts import (
@@ -20,6 +28,10 @@ from app.schemas.contracts import (
 
 router = APIRouter(tags=["vault"])
 logger = get_logger("vault")
+
+_ALLOWED_STORY_STEPS = frozenset(k for k, _ in STORYWORLD_PIPELINE_STEPS)
+_MANUAL_STORY_STEPS = frozenset({"audio_received", "final_published"})
+_NARRATION_BUCKET = "setu-storyworld"
 
 _MEMORY_COLS = (
     "id,family_id,title,category,creator_name,original_language,original_text,"
@@ -713,6 +725,110 @@ async def process_story_pipeline(
     }
 
 
+async def _set_story_job_state(
+    gw: DataGateway,
+    user: AuthenticatedUser,
+    *,
+    story_id: str,
+    step_key: str,
+    status: str,
+    provider: str | None = None,
+    error_code: str | None = None,
+) -> dict[str, object] | None:
+    rest_body: dict[str, object] = {"status": status, "error_code": error_code}
+    if provider is not None:
+        rest_body["provider"] = provider
+        sql = (
+            "UPDATE public.story_processing_jobs "
+            "SET status = $3, provider = $4, error_code = $5 "
+            "WHERE story_id = $1::uuid AND step_key = $2 "
+            "RETURNING step_key, status, provider, error_code, updated_at"
+        )
+        sql_params: tuple[object, ...] = (story_id, step_key, status, provider, error_code)
+    else:
+        sql = (
+            "UPDATE public.story_processing_jobs "
+            "SET status = $3, error_code = $4 "
+            "WHERE story_id = $1::uuid AND step_key = $2 "
+            "RETURNING step_key, status, provider, error_code, updated_at"
+        )
+        sql_params = (story_id, step_key, status, error_code)
+    return await gw.update_rows(
+        user,
+        "story_processing_jobs",
+        sql=sql,
+        sql_params=sql_params,
+        rest_params={"story_id": f"eq.{story_id}", "step_key": f"eq.{step_key}"},
+        rest_body=rest_body,
+        rest_select="step_key,status,provider,error_code,updated_at",
+    )
+
+
+@router.get("/stories/{story_id}/narration-audio")
+async def get_story_narration_audio(
+    story_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Mint a short-lived private signed download URL for persisted Bulbul narration."""
+    sid = str(parse_uuid(story_id, field_name="story_id"))
+    gw = DataGateway(settings)
+    stories = await gw.select_rows(
+        user,
+        "stories",
+        sql="SELECT id, family_id, visibility FROM public.stories WHERE id = $1::uuid",
+        sql_params=(sid,),
+        rest_params={"id": f"eq.{sid}"},
+        rest_select="id,family_id,visibility",
+    )
+    if not stories:
+        raise ApiAppError(code="NOT_FOUND", message="Story not found.", status_code=404)
+    scenes = await gw.select_rows(
+        user,
+        "story_scenes",
+        sql=(
+            "SELECT id, scene_order, narration_audio_key FROM public.story_scenes "
+            "WHERE story_id = $1::uuid ORDER BY scene_order ASC"
+        ),
+        sql_params=(sid,),
+        rest_params={"story_id": f"eq.{sid}", "order": "scene_order.asc"},
+        rest_select="id,scene_order,narration_audio_key",
+    )
+    audio_key = next(
+        (str(sc["narration_audio_key"]) for sc in scenes if sc.get("narration_audio_key")),
+        None,
+    )
+    if not audio_key:
+        raise ApiAppError(
+            code="NARRATION_NOT_FOUND",
+            message="No persisted narration audio exists for this story yet.",
+            status_code=404,
+        )
+    storage = PrivateStorageAdapter(settings)
+    signed_url = await storage.create_signed_download_url_as_user(
+        _NARRATION_BUCKET,
+        audio_key,
+        user_jwt=user.raw_token,
+        expires_in_seconds=300,
+    )
+    if not signed_url:
+        raise ApiAppError(
+            code="STORAGE_SIGN_FAILED",
+            message="Could not generate a signed download URL for the narration audio.",
+            status_code=502,
+            retryable=True,
+        )
+    return {
+        "storyId": sid,
+        "bucket": _NARRATION_BUCKET,
+        "storageKey": audio_key,
+        "signedUrl": signed_url,
+        "mimeType": "audio/wav",
+        "provider": BULBUL_MODEL,
+        "expiresInSeconds": 300,
+    }
+
+
 @router.post("/stories/{story_id}/jobs/{step_key}/retry")
 async def retry_story_job_step(
     story_id: str,
@@ -720,21 +836,418 @@ async def retry_story_job_step(
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
+    """Retry a StoryWorld pipeline step by genuinely enqueueing work on Redis."""
     sid = str(parse_uuid(story_id, field_name="story_id"))
+    if step_key not in _ALLOWED_STORY_STEPS:
+        raise ApiAppError(
+            code="INVALID_STEP_KEY",
+            message=f"Unknown StoryWorld step key '{step_key}'.",
+            status_code=400,
+        )
     gw = DataGateway(settings)
-    updated = await gw.update_rows(
+
+    stories = await gw.select_rows(
+        user,
+        "stories",
+        sql=(
+            "SELECT id, family_id, title, narrator_name, original_language, "
+            "original_transcript, english_translation, consent_recorded "
+            "FROM public.stories WHERE id = $1::uuid"
+        ),
+        sql_params=(sid,),
+        rest_params={"id": f"eq.{sid}"},
+        rest_select=(
+            "id,family_id,title,narrator_name,original_language,"
+            "original_transcript,english_translation,consent_recorded"
+        ),
+    )
+    if not stories:
+        raise ApiAppError(code="NOT_FOUND", message="Story not found.", status_code=404)
+    story = stories[0]
+    if not story.get("consent_recorded"):
+        raise ApiAppError(
+            code="CONSENT_REQUIRED",
+            message="Explicit narrator consent is required before retrying story jobs.",
+            status_code=403,
+        )
+    fid = str(story.get("family_id") or "")
+
+    existing_steps = await gw.select_rows(
         user,
         "story_processing_jobs",
         sql=(
-            "UPDATE public.story_processing_jobs SET status = 'pending', error_code = NULL "
-            "WHERE story_id = $1::uuid AND step_key = $2 "
-            "RETURNING step_key, status, provider, error_code, updated_at"
+            "SELECT step_key, status, provider, error_code, updated_at "
+            "FROM public.story_processing_jobs WHERE story_id = $1::uuid AND step_key = $2"
         ),
         sql_params=(sid, step_key),
         rest_params={"story_id": f"eq.{sid}", "step_key": f"eq.{step_key}"},
-        rest_body={"status": "pending", "error_code": None},
         rest_select="step_key,status,provider,error_code,updated_at",
     )
-    if updated is None:
+    if not existing_steps:
         raise ApiAppError(code="NOT_FOUND", message="Story job step not found.", status_code=404)
-    return {"storyId": sid, "step": updated, "queued": True}
+
+    if step_key in _MANUAL_STORY_STEPS:
+        updated = await _set_story_job_state(
+            gw, user, story_id=sid, step_key=step_key, status="pending", error_code=None
+        )
+        if updated is None:
+            raise ApiAppError(
+                code="FORBIDDEN", message="Not authorized to retry this step.", status_code=403
+            )
+        return {
+            "storyId": sid,
+            "step": updated,
+            "queued": False,
+            "jobMode": "manual-step",
+            "persisted": False,
+        }
+
+    dispatcher = JobDispatcher(settings)
+
+    if step_key != "narration_generation":
+        pending = await _set_story_job_state(
+            gw, user, story_id=sid, step_key=step_key, status="pending", error_code=None
+        )
+        if pending is None:
+            raise ApiAppError(
+                code="FORBIDDEN", message="Not authorized to retry this step.", status_code=403
+            )
+        job_info = await dispatcher.enqueue(
+            "story_processing",
+            {
+                "storyId": sid,
+                "familyId": fid,
+                "stepKey": step_key,
+                "title": str(story.get("title") or "Family Story"),
+                "narratorName": str(story.get("narrator_name") or "Family Elder"),
+                "transcript": str(story.get("original_transcript") or "")[:4000],
+                "translation": str(story.get("english_translation") or "")[:4000],
+            },
+        )
+        return {
+            "storyId": sid,
+            "step": pending,
+            "queued": job_info.mode == "redis-queue",
+            "jobId": job_info.job_id,
+            "jobMode": job_info.mode,
+            "persisted": False,
+        }
+
+    # --- narration_generation: real Redis enqueue -> worker Bulbul TTS -> private Storage ---
+    scenes = await gw.select_rows(
+        user,
+        "story_scenes",
+        sql=(
+            "SELECT id, scene_order, title, caption FROM public.story_scenes "
+            "WHERE story_id = $1::uuid ORDER BY scene_order ASC"
+        ),
+        sql_params=(sid,),
+        rest_params={"story_id": f"eq.{sid}", "order": "scene_order.asc"},
+        rest_select="id,scene_order,title,caption",
+    )
+    if not scenes:
+        await _set_story_job_state(
+            gw,
+            user,
+            story_id=sid,
+            step_key=step_key,
+            status="failed",
+            provider=BULBUL_MODEL,
+            error_code="NO_SCENES_FOR_NARRATION",
+        )
+        raise ApiAppError(
+            code="NO_SCENES_FOR_NARRATION",
+            message="Generate the storyboard scenes before retrying narration generation.",
+            status_code=409,
+            retryable=False,
+        )
+
+    narration_text = str(story.get("original_transcript") or "").strip()[:2400]
+    narration_lang = str(story.get("original_language") or "en-IN").strip() or "en-IN"
+    if not narration_text:
+        await _set_story_job_state(
+            gw,
+            user,
+            story_id=sid,
+            step_key=step_key,
+            status="failed",
+            provider=BULBUL_MODEL,
+            error_code="EMPTY_TTS_TEXT",
+        )
+        raise ApiAppError(
+            code="EMPTY_TTS_TEXT",
+            message="Story transcript is empty; cannot generate narration.",
+            status_code=400,
+        )
+
+    if not settings.sarvam_configured:
+        await _set_story_job_state(
+            gw,
+            user,
+            story_id=sid,
+            step_key=step_key,
+            status="failed",
+            provider=BULBUL_MODEL,
+            error_code="PROVIDER_NOT_CONFIGURED",
+        )
+        raise ApiAppError(
+            code="PROVIDER_NOT_CONFIGURED",
+            message="SARVAM_API_KEY is required for Bulbul narration generation.",
+            status_code=503,
+            retryable=False,
+        )
+
+    if not dispatcher.redis_ready:
+        await _set_story_job_state(
+            gw,
+            user,
+            story_id=sid,
+            step_key=step_key,
+            status="failed",
+            provider=BULBUL_MODEL,
+            error_code="QUEUE_UNAVAILABLE",
+        )
+        raise ApiAppError(
+            code="QUEUE_UNAVAILABLE",
+            message="Redis job queue is unavailable; narration retry was not queued.",
+            status_code=503,
+            retryable=True,
+        )
+
+    lock_key = f"setu:jobs:lock:story:{sid}:{step_key}"
+    lock_token = str(uuid.uuid4())
+    acquired = await dispatcher.acquire_lock(lock_key, lock_token, ttl_seconds=120)
+    if not acquired:
+        raise ApiAppError(
+            code="JOB_ALREADY_IN_PROGRESS",
+            message="A narration retry is already running for this story.",
+            status_code=409,
+            retryable=True,
+        )
+
+    keep_lock = False
+    try:
+        # Prove caller is allowed to update this story job before enqueueing paid TTS work.
+        pending = await _set_story_job_state(
+            gw,
+            user,
+            story_id=sid,
+            step_key=step_key,
+            status="pending",
+            provider=BULBUL_MODEL,
+            error_code=None,
+        )
+        if pending is None:
+            raise ApiAppError(
+                code="FORBIDDEN",
+                message="Not authorized to update this story processing job.",
+                status_code=403,
+            )
+
+        target_scene_id = str(scenes[0].get("id") or "")
+        job_info = await dispatcher.enqueue(
+            "narration_generation",
+            {
+                "storyId": sid,
+                "familyId": fid,
+                "sceneId": target_scene_id,
+                "language": narration_lang,
+                "text": narration_text,
+                "outputAudioCodec": "wav",
+                "consentRecorded": True,
+            },
+        )
+        if job_info.mode != "redis-queue":
+            await _set_story_job_state(
+                gw,
+                user,
+                story_id=sid,
+                step_key=step_key,
+                status="failed",
+                provider=BULBUL_MODEL,
+                error_code="QUEUE_ENQUEUE_FAILED",
+            )
+            raise ApiAppError(
+                code="QUEUE_ENQUEUE_FAILED",
+                message="Could not enqueue narration generation job to Redis.",
+                status_code=503,
+                retryable=True,
+            )
+
+        result = await dispatcher.wait_for_result(job_info.job_id, timeout_seconds=25.0)
+        if result is None:
+            # Worker has not finished within the bounded poll window; keep lock until TTL
+            # so duplicate clicks do not enqueue concurrent Bulbul jobs, and leave DB 'pending'.
+            keep_lock = True
+            return {
+                "storyId": sid,
+                "step": pending,
+                "queued": True,
+                "jobId": job_info.job_id,
+                "jobMode": job_info.mode,
+                "persisted": False,
+                "status": "pending",
+            }
+
+        if result.get("status") == "failed":
+            raw_err = str(result.get("errorCode") or result.get("errorType") or "FAILED")
+            err_code = f"NARRATION_{raw_err}"[:64]
+            await _set_story_job_state(
+                gw,
+                user,
+                story_id=sid,
+                step_key=step_key,
+                status="failed",
+                provider=BULBUL_MODEL,
+                error_code=err_code,
+            )
+            raise ApiAppError(
+                code=err_code,
+                message="Narration generation failed in the background worker.",
+                status_code=502,
+                retryable=True,
+            )
+
+        ephemeral = await dispatcher.consume_ephemeral_audio(job_info.job_id)
+        if not ephemeral or not ephemeral.get("audioBase64"):
+            await _set_story_job_state(
+                gw,
+                user,
+                story_id=sid,
+                step_key=step_key,
+                status="failed",
+                provider=BULBUL_MODEL,
+                error_code="EPHEMERAL_AUDIO_MISSING",
+            )
+            raise ApiAppError(
+                code="EPHEMERAL_AUDIO_MISSING",
+                message="Worker finished narration, but audio payload could not be retrieved.",
+                status_code=502,
+                retryable=True,
+            )
+
+        audio_bytes = base64.b64decode(str(ephemeral["audioBase64"]), validate=True)
+        mime_type = str(ephemeral.get("mimeType") or "audio/wav")
+        provider_name = str(ephemeral.get("provider") or BULBUL_MODEL)
+        storage_key = build_private_storage_key(
+            scope_id=fid,
+            owner_user_id=user.user_id,
+            file_name="narration.wav",
+            object_id=f"{sid[:8]}-{job_info.job_id[:8]}",
+        )
+        storage = PrivateStorageAdapter(settings)
+        try:
+            await storage.upload_object_as_user(
+                _NARRATION_BUCKET,
+                storage_key,
+                audio_bytes,
+                mime_type=mime_type,
+                user_jwt=user.raw_token,
+                upsert=True,
+            )
+        except ApiAppError as exc:
+            await _set_story_job_state(
+                gw,
+                user,
+                story_id=sid,
+                step_key=step_key,
+                status="failed",
+                provider=provider_name,
+                error_code=exc.code[:64],
+            )
+            await dispatcher.update_job_result(
+                job_info.job_id,
+                {
+                    "jobId": job_info.job_id,
+                    "jobType": "narration_generation",
+                    "status": "failed",
+                    "audioGenerated": True,
+                    "persisted": False,
+                    "errorCode": exc.code,
+                    "failedAt": datetime.now(UTC).isoformat(),
+                },
+            )
+            raise
+
+        # Persist audio key on the target scene row (caller JWT + story_scenes RLS).
+        scene_updated = await gw.update_rows(
+            user,
+            "story_scenes",
+            sql=(
+                "UPDATE public.story_scenes SET narration_audio_key = $3 "
+                "WHERE id = $1::uuid AND story_id = $2::uuid RETURNING id, narration_audio_key"
+            ),
+            sql_params=(target_scene_id, sid, storage_key),
+            rest_params={"id": f"eq.{target_scene_id}", "story_id": f"eq.{sid}"},
+            rest_body={"narration_audio_key": storage_key},
+            rest_select="id,narration_audio_key",
+        )
+        if scene_updated is None:
+            await _set_story_job_state(
+                gw,
+                user,
+                story_id=sid,
+                step_key=step_key,
+                status="failed",
+                provider=provider_name,
+                error_code="SCENE_LINK_FAILED",
+            )
+            raise ApiAppError(
+                code="SCENE_LINK_FAILED",
+                message="Audio uploaded, but linking narration to the story scene failed.",
+                status_code=502,
+                retryable=True,
+            )
+
+        completed_step = await _set_story_job_state(
+            gw,
+            user,
+            story_id=sid,
+            step_key=step_key,
+            status="completed",
+            provider=provider_name,
+            error_code=None,
+        )
+        await dispatcher.update_job_result(
+            job_info.job_id,
+            {
+                "jobId": job_info.job_id,
+                "jobType": "narration_generation",
+                "status": "completed",
+                "audioGenerated": True,
+                "persisted": True,
+                "bucket": _NARRATION_BUCKET,
+                "storageKey": storage_key,
+                "byteLength": len(audio_bytes),
+                "provider": provider_name,
+                "requestId": ephemeral.get("requestId"),
+                "completedAt": datetime.now(UTC).isoformat(),
+            },
+        )
+        signed_url = await storage.create_signed_download_url_as_user(
+            _NARRATION_BUCKET,
+            storage_key,
+            user_jwt=user.raw_token,
+            expires_in_seconds=300,
+        )
+        return {
+            "storyId": sid,
+            "step": completed_step or pending,
+            "queued": True,
+            "jobId": job_info.job_id,
+            "jobMode": job_info.mode,
+            "audioGenerated": True,
+            "persisted": True,
+            "bucket": _NARRATION_BUCKET,
+            "storageKey": storage_key,
+            "sceneId": target_scene_id,
+            "byteLength": len(audio_bytes),
+            "mimeType": mime_type,
+            "signedUrl": signed_url,
+            "provider": provider_name,
+            "requestId": ephemeral.get("requestId"),
+            "latencyMs": ephemeral.get("latencyMs"),
+        }
+    finally:
+        if not keep_lock:
+            await dispatcher.release_lock(lock_key, lock_token)

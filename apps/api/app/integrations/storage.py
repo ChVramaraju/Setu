@@ -177,3 +177,96 @@ class PrivateStorageAdapter:
         if isinstance(signed_path, str) and signed_path.startswith("/"):
             return f"{self._settings.storage_url}{signed_path}"
         return None
+
+    async def upload_object_as_user(
+        self,
+        bucket: str,
+        storage_key: str,
+        content: bytes,
+        *,
+        mime_type: str,
+        user_jwt: str,
+        upsert: bool = False,
+    ) -> dict[str, Any]:
+        """Upload bytes directly to a private bucket under the caller's JWT & Storage RLS."""
+        if not self._settings.postgrest_configured:
+            raise ApiAppError(
+                code="STORAGE_NOT_CONFIGURED",
+                message="Supabase Storage URL and publishable key are not configured.",
+                status_code=503,
+                retryable=False,
+            )
+        validate_upload_metadata(
+            bucket=bucket,
+            mime_type=mime_type,
+            size_bytes=len(content),
+            max_bytes=self._settings.storage_max_upload_bytes,
+        )
+        url = f"{self._settings.storage_url}/object/{bucket}/{storage_key}"
+        headers = {
+            "apikey": self._settings.supabase_anon_key,
+            "Authorization": f"Bearer {user_jwt}",
+            "Content-Type": mime_type,
+            "x-upsert": "true" if upsert else "false",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
+                resp = await client.post(url, headers=headers, content=content)
+        except httpx.TimeoutException as exc:
+            raise ApiAppError(
+                code="STORAGE_TIMEOUT",
+                message="Private storage upload timed out.",
+                status_code=504,
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise ApiAppError(
+                code="STORAGE_UNREACHABLE",
+                message="Could not reach Supabase Storage.",
+                status_code=502,
+                retryable=True,
+            ) from exc
+        if resp.status_code >= 400:
+            raise ApiAppError(
+                code=f"STORAGE_UPLOAD_HTTP_{resp.status_code}",
+                message=f"Private storage upload failed with HTTP {resp.status_code}.",
+                status_code=502 if resp.status_code >= 500 else resp.status_code,
+                retryable=resp.status_code >= 500 or resp.status_code == 429,
+            )
+        return {
+            "bucket": bucket,
+            "storageKey": storage_key,
+            "byteLength": len(content),
+            "mimeType": mime_type,
+        }
+
+    async def create_signed_download_url_as_user(
+        self,
+        bucket: str,
+        storage_key: str,
+        *,
+        user_jwt: str,
+        expires_in_seconds: int = 300,
+    ) -> str | None:
+        """Mint a short-lived signed URL using the caller's JWT (never service_role)."""
+        if not self._settings.postgrest_configured:
+            return None
+        ttl = max(60, min(3600, expires_in_seconds))
+        url = f"{self._settings.storage_url}/object/sign/{bucket}/{storage_key}"
+        headers = {
+            "apikey": self._settings.supabase_anon_key,
+            "Authorization": f"Bearer {user_jwt}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
+                resp = await client.post(url, headers=headers, json={"expiresIn": ttl})
+        except httpx.RequestError:
+            return None
+        if resp.status_code >= 400:
+            return None
+        data: dict[str, Any] = resp.json()
+        signed_path = data.get("signedURL") or data.get("signedUrl") or data.get("url")
+        if isinstance(signed_path, str) and signed_path.startswith("/"):
+            return f"{self._settings.storage_url}{signed_path}"
+        return None

@@ -26,6 +26,11 @@ class AuthenticatedUser:
 
 _jwks_clients: dict[str, PyJWKClient] = {}
 
+# Bounded RFC 7519 clock-skew tolerance for small UTC drift between Supabase Auth
+# and the API host (measured +4.361s live). Signature, issuer, audience, exp, iat,
+# and nbf verification remain fully enabled.
+JWT_LEEWAY_SECONDS = 10
+
 
 def _get_jwks_client(jwks_url: str) -> PyJWKClient:
     client = _jwks_clients.get(jwks_url)
@@ -54,6 +59,8 @@ def decode_supabase_jwt(token: str, settings: Settings) -> AuthenticatedUser:
             algorithms=["ES256", "RS256"],
             audience=settings.jwt_audience,
             issuer=settings.expected_issuer,
+            leeway=JWT_LEEWAY_SECONDS,
+            options={"require": ["exp", "sub"]},
         )
     except jwt.ExpiredSignatureError as exc:
         raise ApiAppError(
