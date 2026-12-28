@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -11,20 +11,28 @@ import {
   ChevronRight,
   Clock,
   Mic,
+  Pause,
   Play,
+  RefreshCw,
+  Sparkles,
   Square,
   Subtitles,
   Trash2,
   Upload,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import type { SupportedLocale } from "@setu/shared-types";
 import { getLocaleOption, SETU_LOCALES } from "@/lib/portal/languages";
 import type { StoryProject } from "@/lib/portal/types";
+import { remoteProcessStory, remoteRetryStoryStep } from "@/services/portal-sync";
 import { usePortalContext } from "@/components/portal/PortalContext";
 import { usePortalStore } from "@/stores/portal-store";
 
 export function StoryWorldWorkspace() {
-  const { basePath } = usePortalContext();
+  const { basePath, demoMode, showToast } = usePortalContext();
+  const family = usePortalStore((s) => s.family);
+  const remoteSyncActive = usePortalStore((s) => s.remoteSyncActive);
   const stories = usePortalStore((s) => s.stories);
   const settings = usePortalStore((s) => s.settings);
   const addStoryProject = usePortalStore((s) => s.addStoryProject);
@@ -46,9 +54,114 @@ export function StoryWorldWorkspace() {
   const [sceneIndex, setSceneIndex] = useState(0);
   const [showSubtitles, setShowSubtitles] = useState(true);
   const [captionLang, setCaptionLang] = useState<"translated" | "original">("translated");
+  const [autoPlay, setAutoPlay] = useState(false);
+  const [narrateSpeech, setNarrateSpeech] = useState(false);
+  const [processingId, setProcessingId] = useState<string | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+
+  useEffect(() => {
+    if (!activeStory || !autoPlay) return;
+    const total = activeStory.scenes.length;
+    if (total <= 1) return;
+    const timer = window.setInterval(() => {
+      setSceneIndex((idx) => (idx + 1) % total);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [activeStory, autoPlay]);
+
+  useEffect(() => {
+    if (!activeStory || !narrateSpeech || typeof window === "undefined") return;
+    const sc = activeStory.scenes[sceneIndex];
+    if (!sc || !("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(
+      captionLang === "original" && sceneIndex === 0 ? activeStory.originalTranscript : sc.caption,
+    );
+    utter.lang = captionLang === "original" ? activeStory.originalLanguage : "en-IN";
+    utter.rate = 0.94;
+    window.speechSynthesis.speak(utter);
+    return () => window.speechSynthesis.cancel();
+  }, [activeStory, sceneIndex, narrateSpeech, captionLang]);
+
+  const handleProcessStory = async (st: StoryProject) => {
+    if (demoMode || !remoteSyncActive || !family?.id) {
+      showToast("Draft motion-illustrated scenes are ready in Demo/local mode.", "info");
+      return;
+    }
+    setProcessingId(st.id);
+    const res = await remoteProcessStory(family.id, st.id);
+    setProcessingId(null);
+    if (!res.ok || !res.data) {
+      showToast(res.error?.message || "Could not process story pipeline.", "caution");
+      return;
+    }
+    const rawScenes = Array.isArray(res.data.scenes)
+      ? (res.data.scenes as Array<Record<string, unknown>>)
+      : [];
+    const rawSteps = Array.isArray(res.data.steps)
+      ? (res.data.steps as Array<Record<string, unknown>>)
+      : [];
+    const mappedScenes = rawScenes.map((sc, i) => ({
+      id: typeof sc.id === "string" ? sc.id : `sc_${i + 1}`,
+      title: typeof sc.title === "string" ? sc.title : `Scene ${i + 1}`,
+      caption: typeof sc.caption === "string" ? sc.caption : "",
+      imageUrl:
+        typeof sc.image_storage_key === "string"
+          ? sc.image_storage_key
+          : "/images/landing/storyworld-grandmother.jpg",
+      aiLabelled: true,
+    }));
+    const labelMap: Record<string, string> = {
+      audio_received: "Audio received",
+      speech_transcription: "Speech transcription (Saaras)",
+      language_translation: "Language translation (Mayura)",
+      story_understanding: "Story understanding (Sarvam 105B)",
+      scene_generation: "Scene generation (motion-illustrated)",
+      narration_generation: "Narration generation (Bulbul)",
+      final_published: "Final story published",
+    };
+    const mappedSteps: StoryProject["processingStages"] = rawSteps.map((s) => {
+      const k = String(s.step_key ?? "audio_received");
+      const rawStat = String(s.status ?? "pending");
+      const stat = (
+        ["pending", "in_progress", "completed", "failed", "awaiting_backend"].includes(rawStat)
+          ? rawStat
+          : "awaiting_backend"
+      ) as NonNullable<StoryProject["processingStages"]>[number]["status"];
+      return {
+        key: k as NonNullable<StoryProject["processingStages"]>[number]["key"],
+        label: labelMap[k] ?? k,
+        status: stat,
+      };
+    });
+    usePortalStore.setState((prev) => ({
+      stories: prev.stories.map((item) =>
+        item.id === st.id
+          ? {
+              ...item,
+              scenes: mappedScenes.length > 0 ? mappedScenes : item.scenes,
+              processingStages: mappedSteps.length > 0 ? mappedSteps : item.processingStages,
+            }
+          : item,
+      ),
+    }));
+    showToast("Motion-illustrated storyboard generated (not generated video).", "success");
+  };
+
+  const handleRetryStep = async (storyId: string, stepKey: string) => {
+    if (demoMode || !remoteSyncActive) {
+      showToast("Retry runs against the live backend once authenticated.", "info");
+      return;
+    }
+    const res = await remoteRetryStoryStep(storyId, stepKey);
+    if (!res.ok) {
+      showToast(res.error?.message || "Could not retry step.", "caution");
+      return;
+    }
+    showToast(`Step "${stepKey.replace(/_/g, " ")}" reset to pending.`, "success");
+  };
 
   const toggleRecording = async () => {
     setError(null);
@@ -366,8 +479,20 @@ export function StoryWorldWorkspace() {
                             )}
                             {idx + 1}. {step.label}
                           </span>
-                          <span className="text-[0.64rem] uppercase text-[#F3E7D4]/52">
-                            {step.status.replace("_", " ")}
+                          <span className="flex items-center gap-1.5">
+                            <span className="text-[0.64rem] uppercase text-[#F3E7D4]/52">
+                              {step.status.replace("_", " ")}
+                            </span>
+                            {step.status !== "completed" && !demoMode && remoteSyncActive && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRetryStep(st.id, step.key)}
+                                aria-label={`Retry ${step.label}`}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-[#D6A45F]/30 text-[#F4D69A] hover:border-[#F4D69A]"
+                              >
+                                <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
+                              </button>
+                            )}
                           </span>
                         </li>
                       ))}
@@ -375,17 +500,30 @@ export function StoryWorldWorkspace() {
                   </details>
 
                   <div className="flex flex-wrap gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveStory(st);
-                        setSceneIndex(0);
-                      }}
-                      className="landing-cta-gold min-h-9 px-4 text-xs"
-                    >
-                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                      Play storybook
-                    </button>
+                    {st.scenes.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveStory(st);
+                          setSceneIndex(0);
+                          setAutoPlay(true);
+                        }}
+                        className="landing-cta-gold min-h-9 px-4 text-xs"
+                      >
+                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        Play storybook
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={processingId === st.id}
+                        onClick={() => void handleProcessStory(st)}
+                        className="landing-cta-gold min-h-9 px-4 text-xs disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                        {processingId === st.id ? "Drafting scenes..." : "Generate storyboard"}
+                      </button>
+                    )}
                     {!st.storyboardApproved && (
                       <button
                         type="button"
@@ -425,12 +563,19 @@ export function StoryWorldWorkspace() {
               <div className="absolute inset-0 bg-gradient-to-t from-[#081522] via-[#081522]/25 to-transparent" />
               {currentScene.aiLabelled && (
                 <span className="absolute top-4 left-4 rounded-full border border-[#F4D69A]/40 bg-[#081522]/82 px-3 py-1 text-[0.65rem] text-[#F4D69A]">
-                  Illustrative visual placeholder · AI-labelled
+                  Motion-illustrated fallback · Not generated video
                 </span>
               )}
               <button
                 type="button"
-                onClick={() => setActiveStory(null)}
+                onClick={() => {
+                  setAutoPlay(false);
+                  setNarrateSpeech(false);
+                  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+                    window.speechSynthesis.cancel();
+                  }
+                  setActiveStory(null);
+                }}
                 className="absolute top-4 right-4 rounded-full border border-[#D6A45F]/40 bg-[#081522]/82 px-3 py-1 text-xs text-[#F3E7D4]"
               >
                 Close
@@ -459,6 +604,30 @@ export function StoryWorldWorkspace() {
                 Prev
               </button>
               <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setAutoPlay((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[0.7rem] ${
+                    autoPlay
+                      ? "border-[#F4D69A]/50 bg-[#D6A45F]/18 text-[#F4D69A]"
+                      : "border-[#D6A45F]/24 text-[#F3E7D4]/65"
+                  }`}
+                >
+                  {autoPlay ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                  {autoPlay ? "Pause" : "Auto-play"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNarrateSpeech((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[0.7rem] ${
+                    narrateSpeech
+                      ? "border-[#F4D69A]/50 bg-[#D6A45F]/18 text-[#F4D69A]"
+                      : "border-[#D6A45F]/24 text-[#F3E7D4]/65"
+                  }`}
+                >
+                  {narrateSpeech ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                  Read aloud
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowSubtitles((v) => !v)}

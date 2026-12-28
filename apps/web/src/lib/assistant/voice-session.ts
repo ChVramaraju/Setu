@@ -356,7 +356,7 @@ export class SetuVoiceSessionController {
     // 1) Try server-side Sarvam Bulbul proxy only when live provider is configured
     if (tryServerTts) {
       try {
-        const res = await fetch("/api/assistant/tts", {
+        const res = await fetch("/api/v1/assistant/tts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text, language }),

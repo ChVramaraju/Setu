@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/portal/ui/ConfirmDialog";
 import { usePortalContext } from "@/components/portal/PortalContext";
+import { remoteShareSafetyAnalysis } from "@/services/portal-sync";
 import { usePortalStore } from "@/stores/portal-store";
 
 const RISK_LABELS: Record<"low" | "caution" | "high" | "unknown", string> = {
@@ -24,6 +25,8 @@ const RISK_LABELS: Record<"low" | "caution" | "high" | "unknown", string> = {
 
 export function SafetyWorkspace() {
   const { demoMode, basePath, showToast } = usePortalContext();
+  const family = usePortalStore((s) => s.family);
+  const remoteSyncActive = usePortalStore((s) => s.remoteSyncActive);
   const scamChecks = usePortalStore((s) => s.scamChecks);
   const members = usePortalStore((s) => s.members);
   const runScamCheck = usePortalStore((s) => s.runScamCheck);
@@ -32,8 +35,14 @@ export function SafetyWorkspace() {
 
   const [inputText, setInputText] = useState("");
   const [urlInput, setUrlInput] = useState("");
+  const [senderInput, setSenderInput] = useState("");
+  const [channelInput, setChannelInput] = useState<"sms" | "phone" | "email" | "web" | "unknown">("unknown");
   const [imageName, setImageName] = useState<string | undefined>();
-  const [pendingShare, setPendingShare] = useState<{ checkId: string; memberName: string } | null>(null);
+  const [pendingShare, setPendingShare] = useState<{
+    checkId: string;
+    memberName: string;
+    memberUserId?: string;
+  } | null>(null);
 
   const trustedMembers = members.filter((m) => m.shareSafetyAlerts && !m.isCurrentUser);
 
@@ -44,11 +53,19 @@ export function SafetyWorkspace() {
       inputText.trim() || (urlInput.trim() ? `Link submitted: ${urlInput.trim()}` : `Screenshot attached: ${imageName}`),
       imageName,
       urlInput.trim() || undefined,
+      { sender: senderInput, channel: channelInput },
     );
     setInputText("");
     setUrlInput("");
+    setSenderInput("");
+    setChannelInput("unknown");
     setImageName(undefined);
-    showToast("Checklist analysis completed locally.", "info");
+    showToast(
+      demoMode
+        ? "Checklist analysis completed locally."
+        : "Safety check submitted — OTPs/PINs redacted before storage.",
+      "info",
+    );
   };
 
   return (
@@ -99,19 +116,57 @@ export function SafetyWorkspace() {
           className="portal-input"
         />
 
-        <div>
-          <label htmlFor="scam-url-input" className="text-xs font-medium text-[#F4D69A]">
-            Suspicious URL (optional)
-          </label>
-          <input
-            id="scam-url-input"
-            name="suspiciousUrl"
-            type="url"
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="https://example.invalid/verify"
-            className="portal-input mt-1.5 text-xs"
-          />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label htmlFor="scam-url-input" className="text-xs font-medium text-[#F4D69A]">
+              Suspicious URL (optional)
+            </label>
+            <input
+              id="scam-url-input"
+              name="suspiciousUrl"
+              type="url"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="https://example.invalid/verify"
+              className="portal-input mt-1.5 text-xs"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label htmlFor="scam-sender-input" className="text-xs font-medium text-[#F4D69A]">
+                Sender (optional)
+              </label>
+              <input
+                id="scam-sender-input"
+                name="sender"
+                type="text"
+                value={senderInput}
+                onChange={(e) => setSenderInput(e.target.value)}
+                placeholder="+91... or email"
+                className="portal-input mt-1.5 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="scam-channel-select" className="text-xs font-medium text-[#F4D69A]">
+                Channel
+              </label>
+              <select
+                id="scam-channel-select"
+                name="channel"
+                value={channelInput}
+                onChange={(e) =>
+                  setChannelInput(e.target.value as "sms" | "phone" | "email" | "web" | "unknown")
+                }
+                className="portal-input mt-1.5 text-xs"
+              >
+                <option value="unknown" className="bg-[#081522]">Unknown</option>
+                <option value="sms" className="bg-[#081522]">SMS</option>
+                <option value="phone" className="bg-[#081522]">Phone call</option>
+                <option value="email" className="bg-[#081522]">Email</option>
+                <option value="web" className="bg-[#081522]">Web link</option>
+              </select>
+            </div>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -174,6 +229,9 @@ export function SafetyWorkspace() {
                   </span>
                   <span className="rounded-full border border-[#D6A45F]/22 bg-[#081522]/60 px-2 py-0.5 text-[0.65rem] text-[#F3E7D4]/60">
                     {demoMode ? "Illustrative demo analysis" : check.analysisSource}
+                    {typeof check.confidence === "number"
+                      ? ` · ${Math.round(check.confidence * 100)}% confidence`
+                      : ""}
                   </span>
                 </div>
                 <button
@@ -218,7 +276,13 @@ export function SafetyWorkspace() {
                     <button
                       key={m.id}
                       type="button"
-                      onClick={() => setPendingShare({ checkId: check.id, memberName: m.name })}
+                      onClick={() =>
+                        setPendingShare({
+                          checkId: check.id,
+                          memberName: m.name,
+                          memberUserId: m.userId,
+                        })
+                      }
                       className="rounded-full border border-[#D6A45F]/32 px-3 py-1 text-[0.7rem] text-[#F3E7D4] hover:border-[#F4D69A]"
                     >
                       Share with {m.name}
@@ -240,7 +304,9 @@ export function SafetyWorkspace() {
         title="Share warning check?"
         description={
           pendingShare
-            ? `This records a local note to share this check with ${pendingShare.memberName}. No SMS or email is sent automatically without confirmed backend delivery.`
+            ? !demoMode && remoteSyncActive && pendingShare.memberUserId
+              ? `This shares the minimized warning summary (never raw OTPs) with ${pendingShare.memberName} inside your family space.`
+              : `This records a local note to share this check with ${pendingShare.memberName}. No SMS or email is sent automatically.`
             : ""
         }
         confirmLabel="Confirm share"
@@ -248,7 +314,20 @@ export function SafetyWorkspace() {
         onConfirm={() => {
           if (pendingShare) {
             shareScamCheck(pendingShare.checkId, pendingShare.memberName);
-            showToast(`Marked to share with ${pendingShare.memberName} (local note).`, "success");
+            if (!demoMode && remoteSyncActive && family?.id && pendingShare.memberUserId) {
+              void remoteShareSafetyAnalysis(pendingShare.checkId, {
+                familyId: family.id,
+                sharedWithUserId: pendingShare.memberUserId,
+              }).then((res) => {
+                if (res.ok) {
+                  showToast(`Shared safely with ${pendingShare.memberName}.`, "success");
+                } else {
+                  showToast(res.error?.message || "Could not share safety alert.", "caution");
+                }
+              });
+            } else {
+              showToast(`Marked to share with ${pendingShare.memberName} (local note).`, "success");
+            }
           }
           setPendingShare(null);
         }}

@@ -30,6 +30,7 @@ export interface FamilySpace {
 export interface FamilyMember {
   id: string;
   familyId: string;
+  userId?: string;
   name: string;
   relationship: RelationshipType;
   customRelationship?: string;
@@ -164,8 +165,11 @@ export interface ScamCheckRecord {
   id: string;
   submittedText: string;
   submittedUrl?: string;
+  sender?: string;
+  channel?: "sms" | "phone" | "email" | "web" | "unknown";
   imagePreviewName?: string;
   riskLevel: "low" | "caution" | "high" | "unknown";
+  confidence?: number;
   indicators: string[];
   explanation: string;
   safeNextSteps: string[];
@@ -189,7 +193,7 @@ export interface DocumentRecord {
   plainSummary: string;
   questionsForPro: string[];
   visibility: "private" | "family";
-  sourceLabel: "sarvam-105b" | "local-extraction";
+  sourceLabel: "sarvam-105b" | "local-extraction" | "local-pdf-text" | "ocr-required";
   createdAt: string;
 }
 

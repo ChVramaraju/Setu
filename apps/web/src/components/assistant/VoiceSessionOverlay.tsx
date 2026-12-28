@@ -1,8 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  CheckCircle2,
   Hand,
   Mic,
   MicOff,
@@ -15,7 +17,10 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { requestSarvamChat } from "@/services/sarvam-adapter";
+import {
+  requestSarvamChat,
+  type ProposedAssistantAction,
+} from "@/services/sarvam-adapter";
 import type { SupportedLocale } from "@setu/shared-types";
 import {
   SetuVoiceSessionController,
@@ -78,6 +83,7 @@ export function VoiceSessionOverlay({
   const appendConversationMessage = usePortalStore((s) => s.appendConversationMessage);
   const clearConversation = usePortalStore((s) => s.clearConversation);
   const updateSettings = usePortalStore((s) => s.updateSettings);
+  const addCommitment = usePortalStore((s) => s.addCommitment);
 
   const [state, setState] = useState<AssistantVisualState>("idle");
   const [level, setLevel] = useState(0);
@@ -88,6 +94,9 @@ export function VoiceSessionOverlay({
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [providerMode, setProviderMode] = useState<"checking" | "sarvam" | "local">("checking");
+  const [activeSpecialist, setActiveSpecialist] = useState<string | null>(null);
+  const [suggestedActions, setSuggestedActions] = useState<Array<{ label: string; route: string }>>([]);
+  const [proposedAction, setProposedAction] = useState<ProposedAssistantAction | null>(null);
 
   const controllerRef = useRef<SetuVoiceSessionController | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -178,12 +187,17 @@ export function VoiceSessionOverlay({
 
         if (ctrl.signal.aborted) return;
 
-        if (res.ok && res.data?.configured && res.data.reply) {
+        if (res.ok && res.data?.reply) {
           replyText = res.data.reply;
-          source = "sarvam-105b";
-          setProviderMode("sarvam");
+          source = res.data.configured ? "sarvam-105b" : "local-orchestrator";
+          setProviderMode(res.data.configured ? "sarvam" : "local");
+          setActiveSpecialist(res.data.specialist ?? null);
+          setSuggestedActions(res.data.suggestedActions ?? []);
+          setProposedAction(res.data.proposedAction ?? null);
         } else {
           setProviderMode("local");
+          setActiveSpecialist(null);
+          setProposedAction(null);
         }
       } else {
         setProviderMode("local");
@@ -626,6 +640,87 @@ export function VoiceSessionOverlay({
                   {interimText}
                 </div>
                 <span className="mt-1 px-1 text-[0.66rem] text-[#F4D69A]/70">Hearing now...</span>
+              </div>
+            )}
+
+            {interimText && (
+              <div className="flex flex-col items-end">
+                <div className="max-w-[85%] rounded-2xl border border-dashed border-[#F4D69A]/45 bg-[#10243A]/55 px-4 py-2 text-sm italic text-[#F4D69A]">
+                  {interimText}
+                </div>
+                <span className="mt-1 px-1 text-[0.66rem] text-[#F4D69A]/70">Hearing now...</span>
+              </div>
+            )}
+
+            {proposedAction && (
+              <div className="rounded-2xl border border-[#F4D69A]/40 bg-[#10243A]/72 p-4 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[#F4D69A]">
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Confirm action before saving
+                  </span>
+                  {activeSpecialist && (
+                    <span className="rounded-full border border-[#D6A45F]/24 px-2 py-0.5 text-[0.62rem] uppercase text-[#F3E7D4]/65">
+                      {activeSpecialist.replace(/_/g, " ")}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[#F3E7D4]/90">
+                  {proposedAction.title}
+                  {proposedAction.dueLabel ? ` · ${proposedAction.dueLabel}` : ""}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (proposedAction.title) {
+                        addCommitment({
+                          title: proposedAction.title,
+                          ownerName: settings.displayName || "You",
+                          dueLabel: proposedAction.dueLabel || "Upcoming",
+                          category:
+                            (proposedAction.category as
+                              | "promise"
+                              | "task"
+                              | "reminder"
+                              | "bill"
+                              | "travel"
+                              | "follow-up"
+                              | "medication") ?? "promise",
+                          visibility: "family",
+                          sourceLabel: "Setu Voice Assistant",
+                        });
+                        setNotice(`Saved "${proposedAction.title}" to Family Care.`);
+                      }
+                      setProposedAction(null);
+                    }}
+                    className="landing-cta-gold min-h-8 px-4 text-[0.72rem]"
+                  >
+                    Confirm &amp; save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProposedAction(null)}
+                    className="landing-cta-outline min-h-8 px-3 text-[0.72rem]"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {suggestedActions.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {suggestedActions.map((act) => (
+                  <Link
+                    key={`${act.route}-${act.label}`}
+                    href={demoMode ? act.route.replace(/^\/app/, "/demo") : act.route}
+                    onClick={handleClose}
+                    className="rounded-full border border-[#D6A45F]/32 bg-[#081522]/75 px-3 py-1 text-[0.7rem] text-[#F4D69A] hover:border-[#F4D69A]"
+                  >
+                    {act.label} →
+                  </Link>
+                ))}
               </div>
             )}
 

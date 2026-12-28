@@ -552,7 +552,12 @@ export interface PortalStoreState extends PortalSnapshot {
   deleteStoryProject: (storyId: string) => void;
 
   // Safety (Scam Shield)
-  runScamCheck: (submittedText: string, imagePreviewName?: string, submittedUrl?: string) => ScamCheckRecord;
+  runScamCheck: (
+    submittedText: string,
+    imagePreviewName?: string,
+    submittedUrl?: string,
+    meta?: { sender?: string; channel?: "sms" | "phone" | "email" | "web" | "unknown" },
+  ) => ScamCheckRecord;
   shareScamCheck: (checkId: string, memberName: string) => void;
   deleteScamCheck: (checkId: string) => void;
 
@@ -1287,13 +1292,15 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
     }
   },
 
-  runScamCheck: (submittedText, imagePreviewName, submittedUrl) => {
+  runScamCheck: (submittedText, imagePreviewName, submittedUrl, meta) => {
     const combined = [submittedText, submittedUrl].filter(Boolean).join(" ").trim();
     const result = analyzeSuspiciousContent(combined, imagePreviewName);
     const record: ScamCheckRecord = {
       id: uid("scm"),
       ...result,
       submittedUrl: submittedUrl?.trim() || undefined,
+      sender: meta?.sender?.trim() || undefined,
+      channel: meta?.channel ?? "unknown",
       createdAt: nowIso(),
     };
     commit(set, get, { scamChecks: [record, ...get().scamChecks] });
@@ -1301,14 +1308,32 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       void remoteAnalyzeSafety({
         text: submittedText,
         url: submittedUrl,
+        sender: meta?.sender?.trim() || undefined,
+        channel: meta?.channel ?? "unknown",
         language: get().settings.preferredLanguage,
       }).then((res) => {
         handleRemoteResult(set, res, () => {
           const serverId = typeof res.data?.id === "string" ? res.data.id : null;
-          if (!serverId) return;
+          const serverConf = typeof res.data?.confidence === "number" ? res.data.confidence : undefined;
+          const serverRisk = res.data?.riskCategory;
+          const mappedRisk =
+            serverRisk === "high_risk"
+              ? "high"
+              : serverRisk === "needs_attention"
+                ? "caution"
+                : serverRisk === "low_risk"
+                  ? "low"
+                  : record.riskLevel;
           set({
             scamChecks: get().scamChecks.map((sc) =>
-              sc.id === record.id ? { ...sc, id: serverId } : sc,
+              sc.id === record.id
+                ? {
+                    ...sc,
+                    id: serverId ?? sc.id,
+                    riskLevel: mappedRisk,
+                    confidence: serverConf ?? sc.confidence,
+                  }
+                : sc,
             ),
           });
         });

@@ -69,6 +69,7 @@ function mapMember(row: Row, currentUserId?: string): FamilyMember {
   return {
     id: str(row.id),
     familyId: str(row.family_id),
+    userId: optStr(row.user_id),
     name: str(row.display_name, "Member"),
     relationship: str(row.relationship_label, "Custom") as RelationshipType,
     role,
@@ -196,10 +197,73 @@ function mapMemory(row: Row): MemoryEntry {
   };
 }
 
+const STEP_LABELS: Record<string, string> = {
+  audio_received: "Audio received",
+  speech_transcription: "Speech transcription (Saaras)",
+  language_translation: "Language translation (Mayura)",
+  story_understanding: "Story understanding (Sarvam 105B)",
+  scene_generation: "Scene generation (motion-illustrated)",
+  narration_generation: "Narration generation (Bulbul)",
+  final_published: "Final story published",
+};
+
 function mapStory(row: Row): StoryProject {
   const stageRaw = str(row.overall_status, "draft");
   const transcript = str(row.original_transcript);
   const translation = str(row.english_translation);
+  const rawScenes = Array.isArray(row.scenes) ? (row.scenes as Row[]) : [];
+  const rawSteps = Array.isArray(row.steps) ? (row.steps as Row[]) : [];
+
+  const scenes = rawScenes.map((sc, idx) => ({
+    id: str(sc.id, `sc_${idx + 1}`),
+    title: str(sc.title, `Scene ${idx + 1}`),
+    caption: str(sc.caption),
+    imageUrl: str(sc.image_storage_key, "/images/landing/storyworld-grandmother.jpg"),
+    aiLabelled: bool(sc.ai_labelled, true),
+  }));
+
+  const allowedStatus = new Set([
+    "pending",
+    "in_progress",
+    "completed",
+    "failed",
+    "awaiting_backend",
+  ]);
+  const processingStages: StoryProject["processingStages"] =
+    rawSteps.length > 0
+      ? rawSteps.map((st) => {
+          const key = str(st.step_key, "audio_received");
+          const rawStat = str(st.status, "pending");
+          return {
+            key: key as NonNullable<StoryProject["processingStages"]>[number]["key"],
+            label: STEP_LABELS[key] ?? key.replace(/_/g, " "),
+            status: (allowedStatus.has(rawStat)
+              ? rawStat
+              : "awaiting_backend") as NonNullable<StoryProject["processingStages"]>[number]["status"],
+          };
+        })
+      : [
+          { key: "audio_received", label: "Audio received", status: "awaiting_backend" },
+          {
+            key: "speech_transcription",
+            label: "Text transcript saved (Saaras STT awaiting key)",
+            status: transcript ? "pending" : "awaiting_backend",
+          },
+          {
+            key: "language_translation",
+            label: "Translation (Mayura awaiting key)",
+            status: translation ? "pending" : "awaiting_backend",
+          },
+          { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
+          { key: "scene_generation", label: "Scene generation (motion-illustrated)", status: "awaiting_backend" },
+          { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
+          {
+            key: "final_published",
+            label: "Final story published",
+            status: stageRaw === "published" ? "completed" : "pending",
+          },
+        ];
+
   return {
     id: str(row.id),
     familyId: str(row.family_id),
@@ -211,28 +275,8 @@ function mapStory(row: Row): StoryProject {
     summary: (translation || transcript).slice(0, 140),
     consentRecorded: bool(row.consent_recorded, true),
     storyboardApproved: bool(row.storyboard_approved, false),
-    scenes: [],
-    processingStages: [
-      { key: "audio_received", label: "Audio received", status: "awaiting_backend" },
-      {
-        key: "speech_transcription",
-        label: "Text transcript saved (Saaras STT awaiting key)",
-        status: transcript ? "pending" : "awaiting_backend",
-      },
-      {
-        key: "language_translation",
-        label: "Translation (Mayura awaiting key)",
-        status: translation ? "pending" : "awaiting_backend",
-      },
-      { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
-      { key: "scene_generation", label: "Scene generation", status: "awaiting_backend" },
-      { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
-      {
-        key: "final_published",
-        label: "Final story published",
-        status: stageRaw === "published" ? "completed" : "pending",
-      },
-    ],
+    scenes,
+    processingStages,
     visibility: str(row.visibility, "family") === "private" ? "private" : "family",
     createdAt: str(row.created_at, new Date().toISOString()),
   };
@@ -253,6 +297,14 @@ function mapSafetyCheck(row: Row): ScamCheckRecord {
 }
 
 function mapDocument(row: Row): DocumentRecord {
+  const ext = (row.extraction && typeof row.extraction === "object"
+    ? (row.extraction as Row)
+    : null);
+  const srcRaw = ext ? str(ext.source, "local-extraction") : "local-extraction";
+  const sourceLabel: DocumentRecord["sourceLabel"] =
+    srcRaw === "sarvam-105b" || srcRaw === "local-pdf-text" || srcRaw === "ocr-required"
+      ? srcRaw
+      : "local-extraction";
   return {
     id: str(row.id),
     fileName: str(row.file_name),
@@ -261,12 +313,14 @@ function mapDocument(row: Row): DocumentRecord {
     category: str(row.category, "general") as DocumentRecord["category"],
     visibility: str(row.visibility, "private") === "family" ? "family" : "private",
     extractedText: "",
-    plainSummary: "Uploaded metadata stored privately. Extract text to review a summary.",
-    detectedDates: [],
-    detectedAmounts: [],
-    importantClauses: [],
-    questionsForPro: [],
-    sourceLabel: "local-extraction",
+    plainSummary: ext
+      ? str(ext.summary, "Extraction summary stored privately.")
+      : "Uploaded metadata stored privately. Extract text to review a summary.",
+    detectedDates: ext ? arrStr(ext.detected_dates) : [],
+    detectedAmounts: ext ? arrStr(ext.detected_amounts) : [],
+    importantClauses: ext ? arrStr(ext.important_clauses) : [],
+    questionsForPro: ext ? arrStr(ext.questions_for_professional) : [],
+    sourceLabel,
     createdAt: str(row.created_at, new Date().toISOString()),
   };
 }
@@ -617,9 +671,84 @@ export async function remoteDeleteStory(familyId: string, storyId: string) {
 export async function remoteAnalyzeSafety(payload: {
   text?: string;
   url?: string;
+  sender?: string;
+  channel?: "sms" | "phone" | "email" | "web" | "unknown";
   language?: SupportedLocale;
 }) {
   return setuApiRequest<Row>("/api/v1/safety/analyze", { method: "POST", body: payload });
+}
+
+export async function remoteShareSafetyAnalysis(
+  analysisId: string,
+  payload: { familyId: string; sharedWithUserId: string; note?: string },
+) {
+  return setuApiRequest<Row>(`/api/v1/safety/analyses/${analysisId}/share`, {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function remoteProcessStory(familyId: string, storyId: string) {
+  return setuApiRequest<Row>(`/api/v1/families/${familyId}/stories/${storyId}/process`, {
+    method: "POST",
+  });
+}
+
+export async function remoteRetryStoryStep(storyId: string, stepKey: string) {
+  return setuApiRequest<Row>(`/api/v1/stories/${storyId}/jobs/${stepKey}/retry`, {
+    method: "POST",
+  });
+}
+
+export async function remoteExtractDocumentFile(formData: FormData) {
+  try {
+    const resp = await fetch("/api/v1/documents/extract-file", {
+      method: "POST",
+      body: formData,
+    });
+    const data = (await resp.json().catch(() => null)) as Row | null;
+    if (!resp.ok || !data) {
+      return {
+        ok: false,
+        data: null,
+        error: {
+          code: typeof data?.code === "string" ? data.code : `HTTP_${resp.status}`,
+          message:
+            typeof data?.message === "string"
+              ? data.message
+              : "Could not upload or extract document.",
+          status: resp.status,
+          retryable: resp.status >= 500,
+        },
+      };
+    }
+    return { ok: true, data, error: null };
+  } catch {
+    return {
+      ok: false,
+      data: null,
+      error: {
+        code: "NETWORK_ERROR",
+        message: "Unable to reach document extraction endpoint.",
+        status: 502,
+        retryable: true,
+      },
+    };
+  }
+}
+
+export async function remoteAskDocument(docId: string, question: string) {
+  return setuApiRequest<Row>(`/api/v1/documents/${docId}/ask`, {
+    method: "POST",
+    body: { question },
+  });
+}
+
+export async function remoteCompareDocuments(documentAId: string, documentBId: string) {
+  return setuApiRequest<Row>("/api/v1/documents/compare", {
+    method: "POST",
+    body: { documentAId, documentBId },
+  });
 }
 
 export async function remoteDeleteSafety(analysisId: string) {
