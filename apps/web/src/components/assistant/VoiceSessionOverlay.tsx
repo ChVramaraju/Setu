@@ -93,7 +93,7 @@ export function VoiceSessionOverlay({
   const [interimText, setInterimText] = useState("");
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
-  const [providerMode, setProviderMode] = useState<"checking" | "sarvam" | "local">("checking");
+  const [providerMode, setProviderMode] = useState<"checking" | "sarvam" | "local" | "error">("checking");
   const [activeSpecialist, setActiveSpecialist] = useState<string | null>(null);
   const [suggestedActions, setSuggestedActions] = useState<Array<{ label: string; route: string }>>([]);
   const [proposedAction, setProposedAction] = useState<ProposedAssistantAction | null>(null);
@@ -194,6 +194,16 @@ export function VoiceSessionOverlay({
           setActiveSpecialist(res.data.specialist ?? null);
           setSuggestedActions(res.data.suggestedActions ?? []);
           setProposedAction(res.data.proposedAction ?? null);
+          setNotice(null);
+        } else if (!res.ok) {
+          setProviderMode("error");
+          setActiveSpecialist(null);
+          setProposedAction(null);
+          setNotice(
+            res.error?.status === 401
+              ? "Your session expired — please sign in again to use live Sarvam AI."
+              : res.error?.message || "Assistant request failed. Falling back to local checklist.",
+          );
         } else {
           setProviderMode("local");
           setActiveSpecialist(null);
@@ -292,6 +302,24 @@ export function VoiceSessionOverlay({
     handledInitialPromptRef.current = null;
     onClose();
   }, [onClose]);
+
+  // Probe real server-side Sarvam availability when overlay opens (never claim unconfigured falsely)
+  useEffect(() => {
+    if (!open || demoMode) return;
+    let cancelled = false;
+    fetch("/api/v1/system/capabilities", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { providers?: { sarvam?: boolean } } | null) => {
+        if (cancelled || !d?.providers) return;
+        setProviderMode(d.providers.sarvam ? "sarvam" : "local");
+      })
+      .catch(() => {
+        if (!cancelled) setProviderMode("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, demoMode]);
 
   // Stop live microphone automatically when overlay closes
   useEffect(() => {
@@ -543,7 +571,11 @@ export function VoiceSessionOverlay({
                 ? "Local Demo Assistant · browser speech synthesis/recognition fallback (not Sarvam AI)."
                 : providerMode === "sarvam"
                   ? "Live Sarvam 105B connected server-side."
-                  : "Local orchestrator active · add SARVAM_API_KEY server-side for live Sarvam 105B & Bulbul TTS."}
+                  : providerMode === "checking"
+                    ? "Checking Sarvam AI status..."
+                    : providerMode === "error"
+                      ? "Backend unreachable or session expired — local checklist fallback active."
+                      : "Local orchestrator active · add SARVAM_API_KEY server-side for live Sarvam 105B & Bulbul TTS."}
             </p>
           </div>
         </section>
