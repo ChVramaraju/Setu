@@ -19,6 +19,7 @@ Security rules:
 """
 
 import asyncio
+import json
 import random
 import time
 from dataclasses import dataclass
@@ -266,7 +267,7 @@ class SarvamClient:
         if keyterms and model == SAARAS_MODEL:
             clean_terms = [t.strip()[:64] for t in keyterms if t and t.strip()][:50]
             if clean_terms:
-                form_data["keyterms"] = clean_terms
+                form_data["keyterms"] = json.dumps(clean_terms)
         payload, latency_ms = await self._post_with_retry(
             "/speech-to-text",
             data=form_data,
@@ -380,7 +381,7 @@ class SarvamClient:
         system_prompt: str,
         history: list[dict[str, str]] | None = None,
         untrusted_context: str | None = None,
-        model: str = SARVAM_LLM_MODEL,
+        model: str = SARVAM_CONV_MODEL,
         temperature: float = 0.3,
         max_tokens: int | None = 512,
     ) -> dict[str, Any]:
@@ -416,7 +417,8 @@ class SarvamClient:
             "temperature": temperature,
         }
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+            # Reasoning model `sarvam-105b` consumes tokens in reasoning_content first.
+            body["max_tokens"] = max(max_tokens, 1024) if model == SARVAM_LLM_MODEL else max_tokens
 
         payload, latency_ms = await self._post_with_retry("/v2/chat/completions", json_body=body)
         choices = payload.get("choices") or []
@@ -439,14 +441,15 @@ class SarvamClient:
         filename: str,
         mime_type: str,
         language_code: str = "en-IN",
-        output_format: Literal["markdown", "html", "json"] = "markdown",
+        output_format: Literal["md", "html", "json", "markdown"] = "md",
     ) -> dict[str, Any]:
         """POST /doc-ai/v1/job/parse using Sarvam Vision (replaces legacy doc-digitization)."""
         if not file_bytes:
             raise SarvamProviderError("Document payload is empty.", status_code=400)
+        wire_fmt = "md" if output_format == "markdown" else output_format
         payload, latency_ms = await self._post_with_retry(
             "/doc-ai/v1/job/parse",
-            data={"language_code": language_code, "output_format": output_format},
+            data={"language_code": language_code, "output_format": wire_fmt},
             files={"file": (filename, file_bytes, mime_type)},
         )
         return {

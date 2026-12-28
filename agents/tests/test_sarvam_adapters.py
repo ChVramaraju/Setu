@@ -8,7 +8,7 @@ from agents.sarvam.client import (
     BULBUL_MODEL,
     MAYURA_MODEL,
     SAARAS_MODEL,
-    SARVAM_LLM_MODEL,
+    SARVAM_CONV_MODEL,
     SarvamClient,
     SarvamNotConfiguredError,
     SarvamProviderError,
@@ -79,7 +79,7 @@ def test_sarvam_105b_wraps_untrusted_context() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         assert request.url.path == "/v2/chat/completions"
-        assert body["model"] == SARVAM_LLM_MODEL
+        assert body["model"] == SARVAM_CONV_MODEL
         assert any("<untrusted_context>" in m["content"] for m in body["messages"])
         return httpx.Response(
             200,
