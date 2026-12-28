@@ -68,11 +68,37 @@ async def _load_authorized_family_context(
         rest_params={"family_id": f"eq.{fid}", "order": "event_date.asc", "limit": "5"},
         rest_select="title,date_label",
     )
+    stories = await gw.select_rows(
+        user,
+        "stories",
+        sql=(
+            "SELECT title, narrator_name FROM public.stories "
+            "WHERE family_id = $1::uuid ORDER BY created_at DESC LIMIT 5"
+        ),
+        sql_params=(fid,),
+        rest_params={"family_id": f"eq.{fid}", "order": "created_at.desc", "limit": "5"},
+        rest_select="title,narrator_name",
+    )
+    messages = await gw.select_rows(
+        user,
+        "messages",
+        sql=(
+            "SELECT kind, original_content FROM public.messages "
+            "WHERE family_id = $1::uuid ORDER BY created_at DESC LIMIT 5"
+        ),
+        sql_params=(fid,),
+        rest_params={"family_id": f"eq.{fid}", "order": "created_at.desc", "limit": "5"},
+        rest_select="kind,original_content",
+    )
     lines: list[str] = []
     for c in commitments:
         lines.append(f"Commitment ({c.get('status')}): {c.get('title')} [{c.get('due_label')}]")
     for e in events:
         lines.append(f"Event: {e.get('title')} [{e.get('date_label')}]")
+    for st in stories:
+        lines.append(f"StoryWorld: {st.get('title')} (narrated by {st.get('narrator_name')})")
+    for m in messages:
+        lines.append(f"Message ({m.get('kind')}): {str(m.get('original_content') or '')[:120]}")
     return "\n".join(lines)[:2000] if lines else None
 
 

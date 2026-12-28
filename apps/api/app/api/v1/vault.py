@@ -541,12 +541,22 @@ async def process_story_pipeline(
             status_code=403,
         )
 
-    dispatcher = JobDispatcher(settings)
-    job_info = await dispatcher.enqueue("story_processing", {"storyId": sid, "familyId": fid})
-
     original_lang = str(story.get("original_language") or "en-IN")
     transcript = str(story.get("original_transcript") or "")
     translation = str(story.get("english_translation") or "").strip()
+
+    dispatcher = JobDispatcher(settings)
+    job_info = await dispatcher.enqueue(
+        "story_processing",
+        {
+            "storyId": sid,
+            "familyId": fid,
+            "title": str(story.get("title") or "Family Story"),
+            "narratorName": str(story.get("narrator_name") or "Family Elder"),
+            "transcript": transcript[:4000],
+            "translation": translation[:4000] if translation != transcript else "",
+        },
+    )
     sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
 
     translated_by_sarvam = False

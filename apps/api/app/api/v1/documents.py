@@ -14,6 +14,7 @@ from app.domain.documents import (
     extract_document_locally,
     extract_text_from_upload_bytes,
 )
+from app.integrations.jobs import JobDispatcher
 from app.integrations.sarvam import SarvamProvider
 from app.integrations.storage import (
     PrivateStorageAdapter,
@@ -251,6 +252,10 @@ async def extract_uploaded_file(
         ),
     )
     did = str(doc_row.get("id", ""))
+    job_info = await JobDispatcher(settings).enqueue(
+        "document_extraction",
+        {"documentId": did, "fileName": file_name, "textPreview": text[:2000]},
+    )
     if did:
         try:
             await gw.insert_row(
@@ -318,6 +323,7 @@ async def extract_uploaded_file(
         "document": doc_row,
         "extractedTextPreview": text[:1500],
         "ocrRequired": text_source == "ocr-required",
+        "jobMode": job_info.mode,
         **extracted,
     }
 
