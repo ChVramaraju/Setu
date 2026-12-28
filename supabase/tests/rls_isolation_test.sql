@@ -231,6 +231,53 @@ BEGIN
     IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL: accept_family_invitation did not add Bob to Family A'; END IF;
   END IF;
 
+  -- Regression checks for migration 000007 story_processing_jobs UPDATE hardening
+  IF EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename = 'story_processing_jobs'
+      AND policyname = 'story_jobs_update_owner_or_admin'
+  ) THEN
+    DECLARE
+      v_sj_story uuid;
+      v_sj_rows integer;
+    BEGIN
+      PERFORM set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+      INSERT INTO public.stories (family_id, owner_user_id, title, narrator_name, original_transcript, consent_recorded, visibility)
+      VALUES (v_fam_a, '11111111-1111-4111-8111-111111111111', 'RLS Job Story', 'Alice', 'Synthetic test', true, 'family')
+      RETURNING id INTO v_sj_story;
+
+      INSERT INTO public.story_processing_jobs (story_id, family_id, step_key, status)
+      VALUES (v_sj_story, v_fam_a, 'language_translation', 'pending');
+
+      UPDATE public.story_processing_jobs
+      SET status = 'completed', provider = 'mayura:v1'
+      WHERE story_id = v_sj_story AND step_key = 'language_translation';
+      GET DIAGNOSTICS v_sj_rows = ROW_COUNT;
+      IF v_sj_rows <> 1 THEN RAISE EXCEPTION 'FAIL: Owner could not update story_processing_jobs (%)', v_sj_rows; END IF;
+
+      -- Bob (now adult non-admin in Family A) cannot update Alice's story job
+      PERFORM set_config('request.jwt.claims', '{"sub":"44444444-4444-4444-8444-444444444444","role":"authenticated"}', true);
+      UPDATE public.story_processing_jobs
+      SET status = 'failed'
+      WHERE story_id = v_sj_story AND step_key = 'language_translation';
+      GET DIAGNOSTICS v_sj_rows = ROW_COUNT;
+      IF v_sj_rows <> 0 THEN RAISE EXCEPTION 'FAIL: Non-admin member updated story_processing_jobs (%)', v_sj_rows; END IF;
+
+      -- Alice cannot reassign story_processing_jobs.family_id
+      PERFORM set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+      v_check_failed := false;
+      BEGIN
+        UPDATE public.story_processing_jobs
+        SET family_id = '99999999-9999-4999-8999-999999999999'
+        WHERE story_id = v_sj_story;
+      EXCEPTION WHEN insufficient_privilege THEN
+        v_check_failed := true;
+      END;
+      IF NOT v_check_failed THEN RAISE EXCEPTION 'FAIL: Reassignment of story_processing_jobs.family_id allowed'; END IF;
+    END;
+  END IF;
+
   EXECUTE 'RESET ROLE';
 END $$;
 
