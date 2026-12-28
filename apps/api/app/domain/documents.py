@@ -1,7 +1,11 @@
 """Document Companion extraction, PDF parsing, comparison, and cautious Q&A."""
 
 import io
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from typing import Literal
 
 from pypdf import PdfReader
@@ -92,6 +96,63 @@ def classify_document(file_name: str, text: str) -> DocumentCategory:
     return "general"
 
 
+def _extract_image_text_windows_ocr(file_bytes: bytes, file_name: str) -> str:
+    """Offline Windows WinRT OCR fallback (English profile); returns '' on non-Windows/failure."""
+    if sys.platform != "win32":
+        return ""
+    ext = os.path.splitext(file_name)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
+        ext = ".png"
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+            tf.write(file_bytes)
+            tmp_path = tf.name
+        script = (
+            "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+            "$t = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { "
+            "$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
+            "$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
+            "function A($w,$r){ $n=$t.MakeGenericMethod($r).Invoke($null,@($w)); "
+            "$n.Wait(-1)|Out-Null; $n.Result }; "
+            "[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]|Out-Null; "
+            "[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,"
+            "ContentType=WindowsRuntime]|Out-Null; "
+            "[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]|Out-Null; "
+            "$f = A ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:SETU_OCR_FILE)) "
+            "([Windows.Storage.StorageFile]); "
+            "$s = A ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) "
+            "([Windows.Storage.Streams.IRandomAccessStream]); "
+            "$d = A ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s)) "
+            "([Windows.Graphics.Imaging.BitmapDecoder]); "
+            "$b = A ($d.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); "
+            "$e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
+            "if ($null -ne $e) { "
+            "$o = A ($e.RecognizeAsync($b)) ([Windows.Media.Ocr.OcrResult]); "
+            "Write-Output $o.Text }; "
+            "$s.Dispose()"
+        )
+        env = dict(os.environ)
+        env["SETU_OCR_FILE"] = tmp_path
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+        return proc.stdout.strip()[:24_000] if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def extract_text_from_upload_bytes(
     file_bytes: bytes,
     *,
@@ -99,7 +160,7 @@ def extract_text_from_upload_bytes(
     mime_type: str,
     max_pages: int = 20,
 ) -> tuple[str, list[dict[str, object]], str]:
-    """Extract embedded text from TXT/CSV/MD or digital PDFs without external OCR."""
+    """Extract embedded text from TXT/CSV/MD, digital PDFs, or images via offline WinRT OCR."""
     lower_name = file_name.lower()
     if mime_type.startswith("text/") or lower_name.endswith((".txt", ".md", ".csv")):
         return (
@@ -119,14 +180,20 @@ def extract_text_from_upload_bytes(
                     refs.append({"page": idx, "chars": len(txt), "method": "pdf-text"})
             joined = "\n\n".join(parts)[:24_000]
             if not joined:
-                return (
-                    "",
-                    [],
-                    "ocr-required",
-                )
+                return "", [], "ocr-required"
             return joined, refs, "local-pdf-text"
         except Exception:
             return "", [], "ocr-required"
+    if mime_type.startswith("image/") or lower_name.endswith(
+        (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
+    ):
+        ocr_text = _extract_image_text_windows_ocr(file_bytes, file_name)
+        if ocr_text:
+            return (
+                ocr_text,
+                [{"page": 1, "chars": len(ocr_text), "method": "windows-local-ocr"}],
+                "windows-local-ocr",
+            )
     return "", [], "ocr-required"
 
 

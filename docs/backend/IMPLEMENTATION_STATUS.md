@@ -49,7 +49,8 @@
    - Wired real `POST /api/v1/safety/analyses/{id}/share` on authenticated accounts while keeping `/demo` strictly local.
 7. **Infrastructure:**
    - Real **Resend HTTPS REST adapter** (`apps/api/app/integrations/email.py`) gated on `RESEND_API_KEY`/`EMAIL_FROM` AND `approved_to_send=True`.
-   - **Redis queue dispatcher** (`apps/api/app/integrations/jobs.py`) + worker entrypoint (`apps/api/app/worker.py`) with honest `inline-fallback` when Redis is unconfigured.
+   - **Redis queue dispatcher** (`apps/api/app/integrations/jobs.py`) + worker entrypoint (`apps/api/app/worker.py`) — **LIVE-VERIFIED** on local Docker `setu-redis` (`redis:8-alpine` on `127.0.0.1:6379`, `redis==6.4.0`, `REDIS_URL` set locally, `redisQueue: true`): verified `story_processing` (`retrying` → `completed`, `sceneCount: 3`), `document_extraction` (`completed`, `category: insurance`), and poison job (`retrying` → `failed` → DLQ after 3 attempts).
+   - **Document OCR fallback (`windows-local-ocr`)**: verified offline WinRT OCR on a generated PNG (`Hospital Lab Bill Report Visit date 2027-02-10 Total Rs. 3,450`) and real `pypdf` digital PDF extraction + comparison (`LIC Family Policy Renewal Notice`).
    - In-app reminder delivery (`POST /families/{id}/reminders/{rid}/deliver`).
    - Safe operator readiness endpoint (`GET /api/v1/system/health-detail`, boolean flags only, zero secrets, returns `401` when called anonymously via web BFF).
 
@@ -81,7 +82,7 @@
 | `DATABASE_URL` | `apps/api/.env` | Direct `asyncpg` / SQLAlchemy SSL pool (PostgREST HTTPS gateway with ES256 JWT is live) |
 | `SUPABASE_SERVICE_ROLE_KEY` | `apps/api/.env` | Signed private bucket upload/download URLs (`setu-memories`, `setu-voice`, `setu-documents`, `setu-storyworld`) |
 | `RESEND_API_KEY` + `EMAIL_FROM` | `apps/api/.env` | Live invitation emails (requires explicit send approval) |
-| `REDIS_URL` | `apps/api/.env` + `redis` package | Distributed background worker queue (`inline-fallback` active) |
+| `REDIS_URL` | `apps/api/.env` + `redis==6.4.0` | **RESOLVED locally** (`setu-redis` Docker `redis:8-alpine`, `redisQueue: true`, worker live) |
 | `SENTRY_DSN` / `OTEL_EXPORTER_OTLP_ENDPOINT` | Production runtime env | External APM/error monitoring |
 | Local `tesseract` / `ffmpeg` | Host OS | Optional local OCR/audio transcoding fallback |
 

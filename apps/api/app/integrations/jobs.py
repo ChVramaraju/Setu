@@ -31,7 +31,7 @@ class JobDispatcher:
         if not self._settings.redis_configured:
             return False
         try:
-            import redis  # type: ignore[import-not-found]  # noqa: F401
+            import redis  # noqa: F401
 
             return True
         except ImportError:
@@ -42,9 +42,24 @@ class JobDispatcher:
         now_iso = datetime.now(UTC).isoformat()
         if self.redis_ready:
             try:
-                import redis.asyncio as aioredis  # type: ignore[import-not-found]
+                import redis.asyncio as aioredis
 
-                client = aioredis.from_url(self._settings.redis_url, decode_responses=True)
+                client: Any = aioredis.from_url(  # type: ignore[no-untyped-call]
+                    self._settings.redis_url, decode_responses=True
+                )
+                await client.set(
+                    f"setu:jobs:results:{job_id}",
+                    json.dumps(
+                        {
+                            "jobId": job_id,
+                            "jobType": job_type,
+                            "status": "queued",
+                            "attempt": 0,
+                            "enqueuedAt": now_iso,
+                        }
+                    ),
+                    ex=3600,
+                )
                 await client.rpush(
                     "setu:jobs:queue",
                     json.dumps(
@@ -52,6 +67,7 @@ class JobDispatcher:
                             "jobId": job_id,
                             "jobType": job_type,
                             "payload": payload,
+                            "attempt": 0,
                             "enqueuedAt": now_iso,
                         }
                     ),
