@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 
 from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
@@ -16,7 +17,11 @@ from app.domain.storyworld import (
 )
 from app.integrations.jobs import JobDispatcher
 from app.integrations.sarvam import BULBUL_MODEL, SarvamProvider
-from app.integrations.storage import PrivateStorageAdapter, build_private_storage_key
+from app.integrations.storage import (
+    PrivateStorageAdapter,
+    build_private_storage_key,
+    is_private_family_object_key,
+)
 from app.repositories.base import clamp_limit, parse_uuid
 from app.repositories.data_gateway import DataGateway
 from app.schemas.contracts import (
@@ -28,6 +33,10 @@ from app.schemas.contracts import (
 
 router = APIRouter(tags=["vault"])
 logger = get_logger("vault")
+
+
+class StorageCleanupRetryRequest(BaseModel):
+    keys: list[str] = Field(min_length=1, max_length=20)
 
 _ALLOWED_STORY_STEPS = frozenset(k for k, _ in STORYWORLD_PIPELINE_STEPS)
 _MANUAL_STORY_STEPS = frozenset({"audio_received", "final_published"})
@@ -451,9 +460,52 @@ async def delete_story(
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
+    """Delete a story first under RLS, then clean up its private Storage objects."""
     fid = str(parse_uuid(family_id, field_name="family_id"))
     sid = str(parse_uuid(story_id, field_name="story_id"))
     gw = DataGateway(settings)
+
+    # 1. Collect candidate private storage keys strictly from the target story BEFORE deleting DB.
+    stories = await gw.select_rows(
+        user,
+        "stories",
+        sql=(
+            "SELECT id, family_id, owner_user_id, original_audio_key "
+            "FROM public.stories WHERE family_id = $1::uuid AND id = $2::uuid"
+        ),
+        sql_params=(fid, sid),
+        rest_params={"family_id": f"eq.{fid}", "id": f"eq.{sid}"},
+        rest_select="id,family_id,owner_user_id,original_audio_key",
+    )
+    if not stories:
+        raise ApiAppError(
+            code="NOT_FOUND", message="Story not found or unauthorized.", status_code=404
+        )
+    scenes = await gw.select_rows(
+        user,
+        "story_scenes",
+        sql=(
+            "SELECT id, image_storage_key, narration_audio_key "
+            "FROM public.story_scenes WHERE story_id = $1::uuid"
+        ),
+        sql_params=(sid,),
+        rest_params={"story_id": f"eq.{sid}"},
+        rest_select="id,image_storage_key,narration_audio_key",
+    )
+    raw_keys: list[str] = []
+    orig_audio = stories[0].get("original_audio_key")
+    if isinstance(orig_audio, str):
+        raw_keys.append(orig_audio)
+    for sc in scenes:
+        for field in ("image_storage_key", "narration_audio_key"):
+            val = sc.get(field)
+            if isinstance(val, str):
+                raw_keys.append(val)
+    candidate_keys = list(
+        dict.fromkeys(k for k in raw_keys if is_private_family_object_key(k, family_id=fid))
+    )
+
+    # 2. Commit DB deletion FIRST via caller JWT & RLS. Never delete storage if DB delete fails.
     deleted = await gw.delete_rows(
         user,
         "stories",
@@ -465,7 +517,113 @@ async def delete_story(
         raise ApiAppError(
             code="NOT_FOUND", message="Story not found or unauthorized.", status_code=404
         )
-    return {"deleted": True, "id": sid}
+
+    # 3. Clean up only the deleted story's private objects via caller-JWT Storage RLS.
+    storage = PrivateStorageAdapter(settings)
+    cleanup = await storage.delete_objects_as_user(
+        _NARRATION_BUCKET, candidate_keys, user_jwt=user.raw_token
+    )
+    if cleanup["status"] == "partial_failure":
+        logger.warning(
+            "story storage cleanup partial failure",
+            extra={
+                "context": {
+                    "storyId": sid,
+                    "deletedCount": len(cleanup["deletedKeys"]),
+                    "missingCount": len(cleanup["missingKeys"]),
+                    "failedCount": len(cleanup["failedKeys"]),
+                }
+            },
+        )
+    else:
+        logger.info(
+            "story deleted",
+            extra={
+                "context": {
+                    "storyId": sid,
+                    "deletedCount": len(cleanup["deletedKeys"]),
+                    "missingCount": len(cleanup["missingKeys"]),
+                }
+            },
+        )
+    return {"deleted": True, "id": sid, "storageCleanup": cleanup}
+
+
+@router.post("/families/{family_id}/storage/cleanup-retry")
+async def retry_story_storage_cleanup(
+    family_id: str,
+    payload: StorageCleanupRetryRequest,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Idempotently retry cleanup of caller-owned unreferenced story storage objects."""
+    fid = str(parse_uuid(family_id, field_name="family_id"))
+    gw = DataGateway(settings)
+
+    # Confirm active family membership under RLS.
+    fams = await gw.select_rows(
+        user,
+        "families",
+        sql="SELECT id FROM public.families WHERE id = $1::uuid",
+        sql_params=(fid,),
+        rest_params={"id": f"eq.{fid}"},
+        rest_select="id",
+    )
+    if not fams:
+        raise ApiAppError(code="NOT_FOUND", message="Family not found.", status_code=404)
+
+    # Enforce strict caller-owned prefix (`<family_id>/<auth.uid()>/...`).
+    clean_keys: list[str] = []
+    for key in payload.keys:
+        if not is_private_family_object_key(key, family_id=fid, owner_user_id=user.user_id):
+            raise ApiAppError(
+                code="INVALID_STORAGE_KEY",
+                message="Cleanup key must belong to your own path inside this family.",
+                status_code=400,
+            )
+        clean_keys.append(key)
+
+    # Refuse to delete ANY object still referenced by an active story or scene in this family.
+    active_stories = await gw.select_rows(
+        user,
+        "stories",
+        sql="SELECT id, original_audio_key FROM public.stories WHERE family_id = $1::uuid",
+        sql_params=(fid,),
+        rest_params={"family_id": f"eq.{fid}"},
+        rest_select="id,original_audio_key",
+    )
+    referenced: set[str] = {
+        str(st["original_audio_key"]) for st in active_stories if st.get("original_audio_key")
+    }
+    if active_stories:
+        active_scenes = await gw.select_rows(
+            user,
+            "story_scenes",
+            sql=(
+                "SELECT story_id, image_storage_key, narration_audio_key "
+                "FROM public.story_scenes"
+            ),
+            rest_params={"limit": "500"},
+            rest_select="story_id,image_storage_key,narration_audio_key",
+        )
+        for sc in active_scenes:
+            for field in ("image_storage_key", "narration_audio_key"):
+                val = sc.get(field)
+                if isinstance(val, str) and val:
+                    referenced.add(val)
+
+    skipped_referenced = [k for k in dict.fromkeys(clean_keys) if k in referenced]
+    safe_to_delete = [k for k in dict.fromkeys(clean_keys) if k not in referenced]
+
+    storage = PrivateStorageAdapter(settings)
+    cleanup = await storage.delete_objects_as_user(
+        _NARRATION_BUCKET, safe_to_delete, user_jwt=user.raw_token
+    )
+    return {
+        "familyId": fid,
+        "skippedReferencedKeys": skipped_referenced,
+        **cleanup,
+    }
 
 
 @router.get("/stories/{story_id}/jobs")
@@ -776,10 +934,13 @@ async def get_story_narration_audio(
     stories = await gw.select_rows(
         user,
         "stories",
-        sql="SELECT id, family_id, visibility FROM public.stories WHERE id = $1::uuid",
+        sql=(
+            "SELECT id, family_id, visibility, original_language "
+            "FROM public.stories WHERE id = $1::uuid"
+        ),
         sql_params=(sid,),
         rest_params={"id": f"eq.{sid}"},
-        rest_select="id,family_id,visibility",
+        rest_select="id,family_id,visibility,original_language",
     )
     if not stories:
         raise ApiAppError(code="NOT_FOUND", message="Story not found.", status_code=404)
@@ -825,6 +986,7 @@ async def get_story_narration_audio(
         "signedUrl": signed_url,
         "mimeType": "audio/wav",
         "provider": BULBUL_MODEL,
+        "language": str(stories[0].get("original_language") or "en-IN"),
         "expiresInSeconds": 300,
     }
 
