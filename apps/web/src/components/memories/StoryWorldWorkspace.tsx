@@ -25,7 +25,15 @@ import {
 import type { SupportedLocale } from "@setu/shared-types";
 import { getLocaleOption, SETU_LOCALES } from "@/lib/portal/languages";
 import type { StoryProject } from "@/lib/portal/types";
-import { remoteProcessStory, remoteRetryStoryStep } from "@/services/portal-sync";
+import {
+  mapStory,
+  mapStoryScenes,
+  mapStoryStep,
+  mapStorySteps,
+  remoteListStories,
+  remoteProcessStory,
+  remoteRetryStoryStep,
+} from "@/services/portal-sync";
 import { usePortalContext } from "@/components/portal/PortalContext";
 import { usePortalStore } from "@/stores/portal-store";
 
@@ -36,6 +44,9 @@ export function StoryWorldWorkspace() {
   const stories = usePortalStore((s) => s.stories);
   const settings = usePortalStore((s) => s.settings);
   const addStoryProject = usePortalStore((s) => s.addStoryProject);
+  const createStoryProjectRemote = usePortalStore((s) => s.createStoryProjectRemote);
+  const reconcileStory = usePortalStore((s) => s.reconcileStory);
+  const updateStoryProcessingStep = usePortalStore((s) => s.updateStoryProcessingStep);
   const approveStoryboard = usePortalStore((s) => s.approveStoryboard);
   const deleteStoryProject = usePortalStore((s) => s.deleteStoryProject);
 
@@ -57,6 +68,8 @@ export function StoryWorldWorkspace() {
   const [autoPlay, setAutoPlay] = useState(false);
   const [narrateSpeech, setNarrateSpeech] = useState(false);
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [retryingKey, setRetryingKey] = useState<string | null>(null);
+  const [creatingStory, setCreatingStory] = useState(false);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -92,61 +105,68 @@ export function StoryWorldWorkspace() {
     }
     setProcessingId(st.id);
     const res = await remoteProcessStory(family.id, st.id);
-    setProcessingId(null);
     if (!res.ok || !res.data) {
+      setProcessingId(null);
       showToast(res.error?.message || "Could not process story pipeline.", "caution");
       return;
     }
-    const rawScenes = Array.isArray(res.data.scenes)
-      ? (res.data.scenes as Array<Record<string, unknown>>)
-      : [];
-    const rawSteps = Array.isArray(res.data.steps)
-      ? (res.data.steps as Array<Record<string, unknown>>)
-      : [];
-    const mappedScenes = rawScenes.map((sc, i) => ({
-      id: typeof sc.id === "string" ? sc.id : `sc_${i + 1}`,
-      title: typeof sc.title === "string" ? sc.title : `Scene ${i + 1}`,
-      caption: typeof sc.caption === "string" ? sc.caption : "",
-      imageUrl:
-        typeof sc.image_storage_key === "string"
-          ? sc.image_storage_key
-          : "/images/landing/storyworld-grandmother.jpg",
-      aiLabelled: true,
-    }));
-    const labelMap: Record<string, string> = {
-      audio_received: "Audio received",
-      speech_transcription: "Speech transcription (Saaras)",
-      language_translation: "Language translation (Mayura)",
-      story_understanding: "Story understanding (Sarvam 105B)",
-      scene_generation: "Scene generation (motion-illustrated)",
-      narration_generation: "Narration generation (Bulbul)",
-      final_published: "Final story published",
-    };
-    const mappedSteps: StoryProject["processingStages"] = rawSteps.map((s) => {
-      const k = String(s.step_key ?? "audio_received");
-      const rawStat = String(s.status ?? "pending");
-      const stat = (
-        ["pending", "in_progress", "completed", "failed", "awaiting_backend"].includes(rawStat)
-          ? rawStat
-          : "awaiting_backend"
-      ) as NonNullable<StoryProject["processingStages"]>[number]["status"];
-      return {
-        key: k as NonNullable<StoryProject["processingStages"]>[number]["key"],
-        label: labelMap[k] ?? k,
-        status: stat,
-      };
+
+    const mappedScenes = mapStoryScenes(res.data.scenes);
+    const mappedSteps = mapStorySteps(res.data.steps);
+    const inlineTranslation =
+      typeof res.data.english_translation === "string"
+        ? res.data.english_translation.trim()
+        : typeof res.data.englishTranslation === "string"
+          ? res.data.englishTranslation.trim()
+          : "";
+
+    // Immediately hydrate scenes, pipeline steps, and inline translation (if returned).
+    reconcileStory(st.id, {
+      scenes: mappedScenes.length > 0 ? mappedScenes : st.scenes,
+      processingStages: mappedSteps.length > 0 ? mappedSteps : st.processingStages,
+      ...(inlineTranslation
+        ? {
+            englishTranslation: inlineTranslation,
+            summary: inlineTranslation.slice(0, 140),
+          }
+        : {}),
     });
-    usePortalStore.setState((prev) => ({
-      stories: prev.stories.map((item) =>
-        item.id === st.id
-          ? {
-              ...item,
-              scenes: mappedScenes.length > 0 ? mappedScenes : item.scenes,
-              processingStages: mappedSteps.length > 0 ? mappedSteps : item.processingStages,
-            }
-          : item,
-      ),
-    }));
+
+    let translationSyncFailed = false;
+    // FastAPI `/process` currently returns `translationUpdated: true` while storing
+    // `english_translation` on the parent story row. Re-fetch the authoritative row so
+    // the real Mayura translation appears immediately without reload or guessing.
+    if (!inlineTranslation && res.data.translationUpdated === true) {
+      const storiesRes = await remoteListStories(family.id);
+      const rows = storiesRes.ok && Array.isArray(storiesRes.data?.items)
+        ? storiesRes.data.items
+        : null;
+      const serverRow = rows?.find((r) => String(r.id ?? "") === st.id);
+      if (serverRow) {
+        const refreshed = mapStory(serverRow);
+        reconcileStory(st.id, {
+          originalTranscript: refreshed.originalTranscript,
+          englishTranslation: refreshed.englishTranslation,
+          summary: refreshed.summary,
+          scenes: refreshed.scenes.length > 0 ? refreshed.scenes : mappedScenes,
+          processingStages:
+            refreshed.processingStages && refreshed.processingStages.length > 0
+              ? refreshed.processingStages
+              : mappedSteps,
+        });
+      } else {
+        translationSyncFailed = true;
+      }
+    }
+
+    setProcessingId(null);
+    if (translationSyncFailed) {
+      showToast(
+        "Storyboard generated, but could not refresh the saved translation yet. Reload or retry sync.",
+        "caution",
+      );
+      return;
+    }
     showToast("Motion-illustrated storyboard generated (not generated video).", "success");
   };
 
@@ -155,12 +175,27 @@ export function StoryWorldWorkspace() {
       showToast("Retry runs against the live backend once authenticated.", "info");
       return;
     }
+    const flightKey = `${storyId}:${stepKey}`;
+    setRetryingKey(flightKey);
     const res = await remoteRetryStoryStep(storyId, stepKey);
-    if (!res.ok) {
+    setRetryingKey(null);
+    if (!res.ok || !res.data) {
       showToast(res.error?.message || "Could not retry step.", "caution");
       return;
     }
-    showToast(`Step "${stepKey.replace(/_/g, " ")}" reset to pending.`, "success");
+    const mappedStep = mapStoryStep(res.data.step);
+    if (mappedStep) {
+      updateStoryProcessingStep(storyId, mappedStep);
+      showToast(
+        `Step "${mappedStep.label}" updated to ${mappedStep.status.replace(/_/g, " ")}.`,
+        "success",
+      );
+      return;
+    }
+    showToast(
+      `Retry accepted for "${stepKey.replace(/_/g, " ")}", but step details were missing. Reload to verify.`,
+      "caution",
+    );
   };
 
   const toggleRecording = async () => {
@@ -202,7 +237,7 @@ export function StoryWorldWorkspace() {
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!consentRecorded) {
       setError("Explicit narrator consent is required before saving a StoryWorld project.");
@@ -216,7 +251,7 @@ export function StoryWorldWorkspace() {
       setError("Please enter the original spoken words or transcript.");
       return;
     }
-    addStoryProject({
+    const payload = {
       title,
       narratorName: narratorName.trim() || settings.displayName || "Family Elder",
       originalLanguage: language,
@@ -225,7 +260,22 @@ export function StoryWorldWorkspace() {
       englishTranslation: englishTranslation.trim(),
       consentRecorded: true,
       visibility,
-    });
+    };
+
+    if (!demoMode && remoteSyncActive && family?.id) {
+      setCreatingStory(true);
+      setError(null);
+      const res = await createStoryProjectRemote(payload);
+      setCreatingStory(false);
+      if (!res.ok) {
+        setError(res.error || "Could not save draft storybook. Please try again.");
+        showToast(res.error || "Could not save draft storybook.", "caution");
+        return;
+      }
+    } else {
+      addStoryProject(payload);
+    }
+
     setTitle("");
     setNarratorName("");
     setOriginalTranscript("");
@@ -403,8 +453,12 @@ export function StoryWorldWorkspace() {
               }}
             />
           </label>
-          <button type="submit" className="landing-cta-gold min-h-10 px-5 text-xs">
-            Create draft storybook
+          <button
+            type="submit"
+            disabled={creatingStory}
+            className="landing-cta-gold min-h-10 px-5 text-xs disabled:opacity-60"
+          >
+            {creatingStory ? "Saving draft..." : "Create draft storybook"}
           </button>
         </div>
       </form>
@@ -474,40 +528,48 @@ export function StoryWorldWorkspace() {
                       {(
                         st.processingStages ?? [
                           { key: "audio_received", label: "Audio received", status: st.originalAudioUrl ? "completed" : "pending" },
-                          { key: "speech_transcription", label: "Speech transcription (Saaras)", status: st.originalTranscript ? "completed" : "awaiting_backend" },
+                          { key: "speech_transcription", label: "Speech transcription (Saaras)", status: st.originalTranscript ? "completed" : "pending" },
                           { key: "language_translation", label: "Language translation (Mayura)", status: st.englishTranslation ? "completed" : "awaiting_backend" },
                           { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
-                          { key: "scene_generation", label: "Scene generation", status: "completed" },
+                          { key: "scene_generation", label: "Scene generation (motion-illustrated)", status: st.scenes.length > 0 ? "completed" : "pending" },
                           { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
                           { key: "final_published", label: "Final story published", status: "awaiting_backend" },
                         ]
-                      ).map((step, idx) => (
-                        <li key={step.key} className="flex items-center justify-between gap-2 text-[#F3E7D4]/78">
-                          <span className="flex items-center gap-1.5">
-                            {step.status === "completed" ? (
-                              <CheckCircle2 className="h-3.5 w-3.5 text-[#F4D69A]" aria-hidden="true" />
-                            ) : (
-                              <Clock className="h-3.5 w-3.5 text-[#C87958]" aria-hidden="true" />
-                            )}
-                            {idx + 1}. {step.label}
-                          </span>
-                          <span className="flex items-center gap-1.5">
-                            <span className="text-[0.64rem] uppercase text-[#F3E7D4]/52">
-                              {step.status.replace("_", " ")}
+                      ).map((step, idx) => {
+                        const isRetrying = retryingKey === `${st.id}:${step.key}`;
+                        return (
+                          <li key={step.key} className="flex items-center justify-between gap-2 text-[#F3E7D4]/78">
+                            <span className="flex items-center gap-1.5">
+                              {step.status === "completed" ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-[#F4D69A]" aria-hidden="true" />
+                              ) : (
+                                <Clock className="h-3.5 w-3.5 text-[#C87958]" aria-hidden="true" />
+                              )}
+                              {idx + 1}. {step.label}
                             </span>
-                            {step.status !== "completed" && !demoMode && remoteSyncActive && (
-                              <button
-                                type="button"
-                                onClick={() => void handleRetryStep(st.id, step.key)}
-                                aria-label={`Retry ${step.label}`}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-[#D6A45F]/30 text-[#F4D69A] hover:border-[#F4D69A]"
-                              >
-                                <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
-                              </button>
-                            )}
-                          </span>
-                        </li>
-                      ))}
+                            <span className="flex items-center gap-1.5">
+                              <span className="text-[0.64rem] uppercase text-[#F3E7D4]/52">
+                                {step.status.replace(/_/g, " ")}
+                                {step.provider ? ` · ${step.provider}` : ""}
+                              </span>
+                              {step.status !== "completed" && !demoMode && remoteSyncActive && (
+                                <button
+                                  type="button"
+                                  disabled={isRetrying}
+                                  onClick={() => void handleRetryStep(st.id, step.key)}
+                                  aria-label={`Retry ${step.label}`}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-[#D6A45F]/30 text-[#F4D69A] hover:border-[#F4D69A] disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`h-2.5 w-2.5 ${isRetrying ? "animate-spin" : ""}`}
+                                    aria-hidden="true"
+                                  />
+                                </button>
+                              )}
+                            </span>
+                          </li>
+                        );
+                      })}
                     </ol>
                   </details>
 

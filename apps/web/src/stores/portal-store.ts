@@ -8,6 +8,7 @@ import {
 } from "@/lib/portal/heuristics";
 import { createRajuDemoSnapshot } from "@/lib/portal/demo-data";
 import {
+  mapStory,
   remoteAnalyzeSafety,
   remoteApproveStoryboard,
   remoteCreateCommitment,
@@ -31,6 +32,7 @@ import {
   remoteToggleMemoryFavorite,
   remoteUpdateCommitmentStatus,
   remoteUpdateProfile,
+  STORY_STEP_LABELS,
 } from "@/services/portal-sync";
 import type {
   CareNoteEntry,
@@ -548,6 +550,21 @@ export interface PortalStoreState extends PortalSnapshot {
     consentRecorded: boolean;
     visibility: "family" | "private";
   }) => StoryProject;
+  createStoryProjectRemote: (input: {
+    title: string;
+    narratorName: string;
+    originalLanguage: SupportedLocale;
+    originalAudioUrl?: string;
+    originalTranscript: string;
+    englishTranslation: string;
+    consentRecorded: boolean;
+    visibility: "family" | "private";
+  }) => Promise<{ ok: boolean; story?: StoryProject; error?: string }>;
+  reconcileStory: (storyId: string, patch: Partial<StoryProject>) => void;
+  updateStoryProcessingStep: (
+    storyId: string,
+    step: NonNullable<StoryProject["processingStages"]>[number],
+  ) => void;
   approveStoryboard: (storyId: string) => void;
   deleteStoryProject: (storyId: string) => void;
 
@@ -1205,51 +1222,93 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
 
   addStoryProject: (input) => {
     const createdAt = nowIso();
+    const state = get();
+    const useRemoteDraft = state.remoteSyncActive && state.mode !== "demo";
+    const cleanTranscript = input.originalTranscript.trim();
+    const cleanTranslation = input.englishTranslation.trim();
     const project: StoryProject = {
       id: uid("sty"),
-      familyId: get().family?.id ?? "local",
+      familyId: state.family?.id ?? "local",
       title: input.title.trim(),
       narratorName: input.narratorName.trim() || "Family Elder",
       originalLanguage: input.originalLanguage,
       originalAudioUrl: input.originalAudioUrl,
-      originalTranscript: input.originalTranscript.trim(),
-      englishTranslation: input.englishTranslation.trim(),
-      summary: input.englishTranslation.trim().slice(0, 140) || input.originalTranscript.trim().slice(0, 140),
-      scenes: [
-        {
-          id: uid("sc"),
-          title: "Opening Moment",
-          caption: input.originalTranscript.trim().slice(0, 160) || "Original voice moment preserved intact.",
-          imageUrl: "/images/landing/storyworld-grandmother.jpg",
-          aiLabelled: true,
-        },
-        {
-          id: uid("sc"),
-          title: "The Heart of the Memory",
-          caption:
-            input.englishTranslation.trim().slice(0, 160) ||
-            "Draft illustration placeholder — awaits live image generation pipeline.",
-          imageUrl: "/images/landing/storyworld-frames.jpg",
-          aiLabelled: true,
-        },
-      ],
+      originalTranscript: cleanTranscript,
+      englishTranslation: cleanTranslation,
+      summary: cleanTranslation.slice(0, 140) || cleanTranscript.slice(0, 140),
+      // Never inject fake placeholder scenes in authenticated production mode — otherwise
+      // they hide the real "Generate storyboard" button until reload.
+      scenes: useRemoteDraft
+        ? []
+        : [
+            {
+              id: uid("sc"),
+              title: "Opening Moment",
+              caption: cleanTranscript.slice(0, 160) || "Original voice moment preserved intact.",
+              imageUrl: "/images/landing/storyworld-grandmother.jpg",
+              aiLabelled: true,
+            },
+            {
+              id: uid("sc"),
+              title: "The Heart of the Memory",
+              caption:
+                cleanTranslation.slice(0, 160) ||
+                "Draft illustration placeholder — awaits live image generation pipeline.",
+              imageUrl: "/images/landing/storyworld-frames.jpg",
+              aiLabelled: true,
+            },
+          ],
       consentRecorded: input.consentRecorded,
       storyboardApproved: false,
-      processingStages: [
-        { key: "audio_received", label: "Audio received", status: input.originalAudioUrl ? "completed" : "awaiting_backend" },
-        { key: "speech_transcription", label: "Speech transcription (Saaras)", status: input.originalTranscript.trim() ? "completed" : "awaiting_backend" },
-        { key: "language_translation", label: "Language translation (Mayura)", status: input.englishTranslation.trim() ? "completed" : "awaiting_backend" },
-        { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
-        { key: "scene_generation", label: "Scene generation", status: "awaiting_backend" },
-        { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
-        { key: "final_published", label: "Final story published", status: "pending" },
-      ],
+      processingStages: useRemoteDraft
+        ? [
+            { key: "audio_received", label: STORY_STEP_LABELS.audio_received, status: "pending" },
+            {
+              key: "speech_transcription",
+              label: STORY_STEP_LABELS.speech_transcription,
+              status: cleanTranscript ? "completed" : "pending",
+            },
+            {
+              key: "language_translation",
+              label: STORY_STEP_LABELS.language_translation,
+              status: cleanTranslation ? "completed" : "awaiting_backend",
+            },
+            {
+              key: "story_understanding",
+              label: STORY_STEP_LABELS.story_understanding,
+              status: "awaiting_backend",
+            },
+            {
+              key: "scene_generation",
+              label: STORY_STEP_LABELS.scene_generation,
+              status: "pending",
+            },
+            {
+              key: "narration_generation",
+              label: STORY_STEP_LABELS.narration_generation,
+              status: "awaiting_backend",
+            },
+            {
+              key: "final_published",
+              label: STORY_STEP_LABELS.final_published,
+              status: "awaiting_backend",
+            },
+          ]
+        : [
+            { key: "audio_received", label: "Audio received", status: input.originalAudioUrl ? "completed" : "awaiting_backend" },
+            { key: "speech_transcription", label: "Speech transcription (Saaras)", status: cleanTranscript ? "completed" : "awaiting_backend" },
+            { key: "language_translation", label: "Language translation (Mayura)", status: cleanTranslation ? "completed" : "awaiting_backend" },
+            { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
+            { key: "scene_generation", label: "Scene generation", status: "awaiting_backend" },
+            { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
+            { key: "final_published", label: "Final story published", status: "pending" },
+          ],
       visibility: input.visibility,
       createdAt,
     };
-    commit(set, get, { stories: [project, ...get().stories] });
-    const famId = get().family?.id;
-    if (get().remoteSyncActive && famId && input.consentRecorded) {
+    commit(set, get, { stories: [project, ...state.stories] });
+    const famId = state.family?.id;
+    if (useRemoteDraft && famId && input.consentRecorded) {
       void remoteCreateStory(famId, {
         title: project.title,
         narratorName: project.narratorName,
@@ -1258,16 +1317,74 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         englishTranslation: project.englishTranslation,
         visibility: project.visibility,
       }).then((res) => {
-        handleRemoteResult(set, res, () => {
-          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
-          if (!serverId) return;
+        if (!res.ok || !res.data) {
           set({
-            stories: get().stories.map((st) => (st.id === project.id ? { ...st, id: serverId } : st)),
+            stories: get().stories.filter((st) => st.id !== project.id),
+            remoteSyncError: res.error?.message || "Could not create story on server.",
           });
+          return;
+        }
+        const reconciled = mapStory(res.data);
+        set({
+          remoteSyncError: null,
+          stories: get().stories.map((st) => (st.id === project.id ? reconciled : st)),
         });
       });
     }
     return project;
+  },
+
+  createStoryProjectRemote: async (input) => {
+    const state = get();
+    const famId = state.family?.id;
+    if (!state.remoteSyncActive || state.mode === "demo" || !famId) {
+      const localStory = state.addStoryProject(input);
+      return { ok: true, story: localStory };
+    }
+    if (!input.consentRecorded) {
+      return { ok: false, error: "Explicit narrator consent is required." };
+    }
+    const cleanTranscript = input.originalTranscript.trim();
+    const cleanTranslation = input.englishTranslation.trim();
+    const res = await remoteCreateStory(famId, {
+      title: input.title.trim(),
+      narratorName: input.narratorName.trim() || "Family Elder",
+      originalLanguage: input.originalLanguage,
+      originalTranscript: cleanTranscript,
+      englishTranslation: cleanTranslation,
+      visibility: input.visibility,
+    });
+    if (!res.ok || !res.data) {
+      const msg = res.error?.message || "Could not save story draft to backend.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    const reconciled = mapStory(res.data);
+    set({
+      remoteSyncError: null,
+      stories: [reconciled, ...get().stories.filter((st) => st.id !== reconciled.id)],
+    });
+    return { ok: true, story: reconciled };
+  },
+
+  reconcileStory: (storyId, patch) => {
+    set({
+      stories: get().stories.map((st) => (st.id === storyId ? { ...st, ...patch } : st)),
+    });
+  },
+
+  updateStoryProcessingStep: (storyId, updatedStep) => {
+    set({
+      stories: get().stories.map((st) => {
+        if (st.id !== storyId) return st;
+        const existing = st.processingStages ?? [];
+        const hasMatch = existing.some((s) => s.key === updatedStep.key);
+        const nextStages = hasMatch
+          ? existing.map((s) => (s.key === updatedStep.key ? { ...s, ...updatedStep } : s))
+          : [...existing, updatedStep];
+        return { ...st, processingStages: nextStages };
+      }),
+    });
   },
 
   approveStoryboard: (storyId) => {

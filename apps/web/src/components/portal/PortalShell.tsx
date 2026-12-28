@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { VoiceSessionOverlay } from "@/components/assistant/VoiceSessionOverlay";
 import type { ServerSessionState } from "@/lib/auth/session";
 import type { AssistantVisualState } from "@/lib/assistant/voice-session";
@@ -37,54 +38,38 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
   const [systemPrefersLight, setSystemPrefersLight] = useState(false);
   const [backendSyncState, setBackendSyncState] = useState<BackendSyncState>("idle");
   const [backendSyncError, setBackendSyncError] = useState<string | null>(null);
+  const [backendSyncStatus, setBackendSyncStatus] = useState<number>(0);
   const [toast, setToast] = useState<{ message: string; tone: "info" | "success" | "caution" } | null>(null);
+  const inFlightSyncRef = useRef<Promise<void> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refreshBackend = useCallback(async () => {
     if (demoMode || !auth.authenticated) return;
-    setBackendSyncState("loading");
-    setBackendSyncError(null);
-    const result = await fetchProductionPortalSnapshot(auth.user?.id);
-    if (!result.ok || !result.snapshot) {
-      setBackendSyncState("error");
-      setBackendSyncError(result.error || "Unable to sync with Setu backend API.");
-      usePortalStore.getState().setRemoteSyncStatus(false, result.error);
-      return;
+    if (inFlightSyncRef.current) {
+      return inFlightSyncRef.current;
     }
-    usePortalStore.setState((curr) => ({
-      ...curr,
-      ...result.snapshot,
-      settings: {
-        ...curr.settings,
-        ...(result.snapshot?.settings ?? {}),
-        voiceCloningEnabled: false,
-      },
-      hydrated: true,
-      mode: "production",
-      remoteSyncActive: true,
-      remoteSyncError: null,
-    }));
-    setBackendSyncState("synced");
-  }, [demoMode, auth.authenticated, auth.user?.id]);
-
-  const remoteSyncError = usePortalStore((s) => s.remoteSyncError);
-
-  useEffect(() => {
-    hydrate(
-      demoMode ? "Arjun" : auth.user?.fullName?.split(" ")[0],
-      demoMode ? "demo" : "production",
-      !demoMode && auth.authenticated,
-    );
-  }, [hydrate, demoMode, auth.user?.fullName, auth.authenticated]);
-
-  useEffect(() => {
-    if (demoMode || !auth.authenticated) return;
-    let active = true;
-    fetchProductionPortalSnapshot(auth.user?.id).then((result) => {
-      if (!active) return;
+    const syncTask = (async () => {
+      setBackendSyncState("loading");
+      setBackendSyncError(null);
+      setBackendSyncStatus(0);
+      const result = await fetchProductionPortalSnapshot(auth.user?.id);
+      if (!mountedRef.current) return;
       if (!result.ok || !result.snapshot) {
+        const msg =
+          result.statusCode === 401
+            ? "Your session expired. Please sign in again."
+            : result.error || "Unable to sync with Setu backend API.";
         setBackendSyncState("error");
-        setBackendSyncError(result.error || "Unable to sync with Setu backend API.");
-        usePortalStore.getState().setRemoteSyncStatus(false, result.error);
+        setBackendSyncError(msg);
+        setBackendSyncStatus(result.statusCode);
+        usePortalStore.getState().setRemoteSyncStatus(false, msg);
         return;
       }
       usePortalStore.setState((curr) => ({
@@ -100,12 +85,29 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
         remoteSyncActive: true,
         remoteSyncError: null,
       }));
+      setBackendSyncStatus(200);
       setBackendSyncState("synced");
+    })().finally(() => {
+      inFlightSyncRef.current = null;
     });
-    return () => {
-      active = false;
-    };
+    inFlightSyncRef.current = syncTask;
+    return syncTask;
   }, [demoMode, auth.authenticated, auth.user?.id]);
+
+  const remoteSyncError = usePortalStore((s) => s.remoteSyncError);
+
+  useEffect(() => {
+    hydrate(
+      demoMode ? "Arjun" : auth.user?.fullName?.split(" ")[0],
+      demoMode ? "demo" : "production",
+      !demoMode && auth.authenticated,
+    );
+  }, [hydrate, demoMode, auth.user?.fullName, auth.authenticated]);
+
+  useEffect(() => {
+    if (demoMode || !auth.authenticated) return;
+    void refreshBackend();
+  }, [demoMode, auth.authenticated, refreshBackend]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
@@ -205,16 +207,28 @@ export function PortalShell({ auth, demoMode = false, children }: PortalShellPro
                 >
                   <span>
                     {backendSyncState === "error"
-                      ? `Could not load live family data from the backend API${backendSyncError ? `: ${backendSyncError}` : "."}`
+                      ? backendSyncStatus === 401
+                        ? backendSyncError || "Your session expired. Please sign in again."
+                        : `Could not load live family data from the backend API${backendSyncError ? `: ${backendSyncError}` : "."}`
                       : `Backend sync error: ${remoteSyncError}`}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void refreshBackend()}
-                    className="rounded-lg border border-[#D6A45F]/55 px-3 py-1.5 text-xs font-medium text-[#F4D69A] hover:bg-[#D6A45F]/15"
-                  >
-                    Retry sync
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {backendSyncStatus === 401 && (
+                      <Link
+                        href="/login?next=%2Fapp"
+                        className="rounded-lg border border-[#F4D69A]/60 bg-[#D6A45F]/15 px-3 py-1.5 text-xs font-medium text-[#F4D69A] hover:bg-[#D6A45F]/25"
+                      >
+                        Sign in
+                      </Link>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void refreshBackend()}
+                      className="rounded-lg border border-[#D6A45F]/55 px-3 py-1.5 text-xs font-medium text-[#F4D69A] hover:bg-[#D6A45F]/15"
+                    >
+                      Retry sync
+                    </button>
+                  </div>
                 </div>
               )}
               {!demoMode && auth.authenticated && backendSyncState === "loading" && (

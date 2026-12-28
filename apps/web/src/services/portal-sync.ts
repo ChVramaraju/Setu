@@ -197,7 +197,7 @@ function mapMemory(row: Row): MemoryEntry {
   };
 }
 
-const STEP_LABELS: Record<string, string> = {
+export const STORY_STEP_LABELS: Record<string, string> = {
   audio_received: "Audio received",
   speech_transcription: "Speech transcription (Saaras)",
   language_translation: "Language translation (Mayura)",
@@ -207,60 +207,103 @@ const STEP_LABELS: Record<string, string> = {
   final_published: "Final story published",
 };
 
-function mapStory(row: Row): StoryProject {
-  const stageRaw = str(row.overall_status, "draft");
-  const transcript = str(row.original_transcript);
-  const translation = str(row.english_translation);
-  const rawScenes = Array.isArray(row.scenes) ? (row.scenes as Row[]) : [];
-  const rawSteps = Array.isArray(row.steps) ? (row.steps as Row[]) : [];
+const ALLOWED_STORY_STEP_KEYS = new Set([
+  "audio_received",
+  "speech_transcription",
+  "language_translation",
+  "story_understanding",
+  "scene_generation",
+  "narration_generation",
+  "final_published",
+]);
 
-  const scenes = rawScenes.map((sc, idx) => ({
+const ALLOWED_STORY_STEP_STATUS = new Set([
+  "pending",
+  "in_progress",
+  "completed",
+  "failed",
+  "awaiting_backend",
+]);
+
+export function mapStoryScenes(rawScenes: unknown): StoryProject["scenes"] {
+  if (!Array.isArray(rawScenes)) return [];
+  return (rawScenes as Row[]).map((sc, idx) => ({
     id: str(sc.id, `sc_${idx + 1}`),
     title: str(sc.title, `Scene ${idx + 1}`),
     caption: str(sc.caption),
     imageUrl: str(sc.image_storage_key, "/images/landing/storyworld-grandmother.jpg"),
     aiLabelled: bool(sc.ai_labelled, true),
   }));
+}
 
-  const allowedStatus = new Set([
-    "pending",
-    "in_progress",
-    "completed",
-    "failed",
-    "awaiting_backend",
-  ]);
+export function mapStoryStep(
+  rawStep: unknown,
+): NonNullable<StoryProject["processingStages"]>[number] | null {
+  if (!rawStep || typeof rawStep !== "object") return null;
+  const st = rawStep as Row;
+  const rawKey = str(st.step_key);
+  if (!ALLOWED_STORY_STEP_KEYS.has(rawKey)) return null;
+  const rawStat = str(st.status, "pending");
+  return {
+    key: rawKey as NonNullable<StoryProject["processingStages"]>[number]["key"],
+    label: STORY_STEP_LABELS[rawKey] ?? rawKey.replace(/_/g, " "),
+    status: (ALLOWED_STORY_STEP_STATUS.has(rawStat)
+      ? rawStat
+      : "awaiting_backend") as NonNullable<StoryProject["processingStages"]>[number]["status"],
+    provider: optStr(st.provider),
+    errorCode: st.error_code === null ? null : optStr(st.error_code),
+    updatedAt: optStr(st.updated_at),
+  };
+}
+
+export function mapStorySteps(rawSteps: unknown): NonNullable<StoryProject["processingStages"]> {
+  if (!Array.isArray(rawSteps)) return [];
+  return rawSteps
+    .map(mapStoryStep)
+    .filter((s): s is NonNullable<StoryProject["processingStages"]>[number] => s !== null);
+}
+
+export function mapStory(row: Row): StoryProject {
+  const stageRaw = str(row.overall_status, "draft");
+  const transcript = str(row.original_transcript);
+  const translation = str(row.english_translation);
+  const scenes = mapStoryScenes(row.scenes);
+  const mappedSteps = mapStorySteps(row.steps);
+
   const processingStages: StoryProject["processingStages"] =
-    rawSteps.length > 0
-      ? rawSteps.map((st) => {
-          const key = str(st.step_key, "audio_received");
-          const rawStat = str(st.status, "pending");
-          return {
-            key: key as NonNullable<StoryProject["processingStages"]>[number]["key"],
-            label: STEP_LABELS[key] ?? key.replace(/_/g, " "),
-            status: (allowedStatus.has(rawStat)
-              ? rawStat
-              : "awaiting_backend") as NonNullable<StoryProject["processingStages"]>[number]["status"],
-          };
-        })
+    mappedSteps.length > 0
+      ? mappedSteps
       : [
-          { key: "audio_received", label: "Audio received", status: "awaiting_backend" },
+          { key: "audio_received", label: STORY_STEP_LABELS.audio_received, status: "pending" },
           {
             key: "speech_transcription",
-            label: "Speech transcription (Saaras)",
-            status: transcript ? "pending" : "awaiting_backend",
+            label: STORY_STEP_LABELS.speech_transcription,
+            status: transcript ? "completed" : "pending",
           },
           {
             key: "language_translation",
-            label: "Language translation (Mayura)",
-            status: translation && translation !== transcript ? "pending" : "awaiting_backend",
+            label: STORY_STEP_LABELS.language_translation,
+            status: translation && translation !== transcript ? "completed" : "awaiting_backend",
           },
-          { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
-          { key: "scene_generation", label: "Scene generation (motion-illustrated)", status: "awaiting_backend" },
-          { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
+          {
+            key: "story_understanding",
+            label: STORY_STEP_LABELS.story_understanding,
+            status: "awaiting_backend",
+          },
+          {
+            key: "scene_generation",
+            label: STORY_STEP_LABELS.scene_generation,
+            status: scenes.length > 0 ? "completed" : "pending",
+          },
+          {
+            key: "narration_generation",
+            label: STORY_STEP_LABELS.narration_generation,
+            status: "awaiting_backend",
+          },
           {
             key: "final_published",
-            label: "Final story published",
-            status: stageRaw === "published" ? "completed" : "pending",
+            label: STORY_STEP_LABELS.final_published,
+            status: stageRaw === "published" ? "completed" : "awaiting_backend",
           },
         ];
 
@@ -362,26 +405,10 @@ export interface HydrationResult {
 export async function fetchProductionPortalSnapshot(
   currentUserId?: string,
 ): Promise<HydrationResult> {
-  const [
-    profileRes,
-    familiesRes,
-    consentsRes,
-    safetyRes,
-    docsRes,
-    notifsRes,
-    contactsRes,
-    privacyRes,
-  ] = await Promise.all([
-    setuApiRequest<Row>("/api/v1/me/profile"),
-    setuApiRequest<{ items?: Row[] }>("/api/v1/families"),
-    setuApiRequest<{ items?: Row[] }>("/api/v1/me/consents"),
-    setuApiRequest<{ items?: Row[] }>("/api/v1/safety/history"),
-    setuApiRequest<{ items?: Row[] }>("/api/v1/documents"),
-    setuApiRequest<{ items?: Row[] }>("/api/v1/notifications"),
-    setuApiRequest<{ items?: Row[] }>("/api/v1/me/trusted-contacts"),
-    setuApiRequest<Row>("/api/v1/me/privacy"),
-  ]);
-
+  // Probe the critical protected endpoint first so expired/revoked sessions fail cleanly
+  // with 1 request instead of bursting 8 parallel 401s, and so the BFF can coalesce any
+  // token refresh or clock-skew readiness wait before fanning out.
+  const familiesRes = await setuApiRequest<{ items?: Row[] }>("/api/v1/families");
   if (!familiesRes.ok) {
     return {
       ok: false,
@@ -390,6 +417,24 @@ export async function fetchProductionPortalSnapshot(
       statusCode: familiesRes.error?.status ?? 0,
     };
   }
+
+  const [
+    profileRes,
+    consentsRes,
+    safetyRes,
+    docsRes,
+    notifsRes,
+    contactsRes,
+    privacyRes,
+  ] = await Promise.all([
+    setuApiRequest<Row>("/api/v1/me/profile"),
+    setuApiRequest<{ items?: Row[] }>("/api/v1/me/consents"),
+    setuApiRequest<{ items?: Row[] }>("/api/v1/safety/history"),
+    setuApiRequest<{ items?: Row[] }>("/api/v1/documents"),
+    setuApiRequest<{ items?: Row[] }>("/api/v1/notifications"),
+    setuApiRequest<{ items?: Row[] }>("/api/v1/me/trusted-contacts"),
+    setuApiRequest<Row>("/api/v1/me/privacy"),
+  ]);
 
   const families = (familiesRes.data?.items ?? []).map(mapFamily);
   const activeFamily = families[0] ?? null;
@@ -693,6 +738,10 @@ export async function remoteShareSafetyAnalysis(
     method: "POST",
     body: payload,
   });
+}
+
+export async function remoteListStories(familyId: string) {
+  return setuApiRequest<{ items?: Row[] }>(`/api/v1/families/${familyId}/stories`);
 }
 
 export async function remoteProcessStory(familyId: string, storyId: string) {

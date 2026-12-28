@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchProductionPortalSnapshot } from "./portal-sync";
+import { fetchProductionPortalSnapshot, mapStory } from "./portal-sync";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -160,5 +160,60 @@ describe("portal-sync real BFF hydration & honest error handling", () => {
     expect(res.snapshot).toBeNull();
     expect(res.statusCode).toBe(502);
     expect(res.error).toMatch(/not reachable/i);
+  });
+
+  it("stops after 1 call on 401 instead of bursting 8 unauthorized requests", async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({
+        code: "INVALID_TOKEN",
+        message: "Authentication token could not be verified.",
+        status: 401,
+        retryable: false,
+      }),
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const res = await fetchProductionPortalSnapshot("u1");
+    expect(res.ok).toBe(false);
+    expect(res.statusCode).toBe(401);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("/api/v1/families");
+  });
+
+  it("maps story rows with zero scenes and preserves provider/error_code/updated_at metadata", () => {
+    const mapped = mapStory({
+      id: "st-1",
+      family_id: "fam-1",
+      title: "Draft Tale",
+      narrator_name: "Elder",
+      original_language: "te-IN",
+      original_transcript: "మనం కథలు చెప్పుకున్నాం.",
+      english_translation: "",
+      consent_recorded: true,
+      storyboard_approved: false,
+      overall_status: "draft",
+      visibility: "family",
+      scenes: [],
+      steps: [
+        {
+          step_key: "narration_generation",
+          status: "pending",
+          provider: "bulbul:v4-flash",
+          error_code: null,
+          updated_at: "2026-12-28T15:53:39Z",
+        },
+      ],
+    });
+    expect(mapped.scenes).toEqual([]);
+    expect(mapped.processingStages?.[0]).toMatchObject({
+      key: "narration_generation",
+      status: "pending",
+      provider: "bulbul:v4-flash",
+      errorCode: null,
+      updatedAt: "2026-12-28T15:53:39Z",
+    });
   });
 });

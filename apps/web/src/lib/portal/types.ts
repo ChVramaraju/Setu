@@ -141,6 +141,9 @@ export interface StoryProcessingStage {
     | "final_published";
   label: string;
   status: "pending" | "in_progress" | "completed" | "failed" | "awaiting_backend";
+  provider?: string;
+  errorCode?: string | null;
+  updatedAt?: string;
 }
 
 export interface StoryProject {
