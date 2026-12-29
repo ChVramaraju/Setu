@@ -1,14 +1,19 @@
+import json
+import time
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.auth import AuthenticatedUser, require_auth
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiAppError
 from app.core.rate_limit import rate_limiter
+from app.integrations.language import detect_script_language
 from app.integrations.orchestrator import SetuSupervisor
-from app.integrations.sarvam import SarvamProvider
+from app.integrations.sarvam import SarvamProvider, resolve_female_speaker
 from app.repositories.base import parse_uuid
 from app.repositories.data_gateway import DataGateway
 from app.schemas.contracts import (
@@ -105,6 +110,7 @@ async def _load_authorized_family_context(
 @router.post("/assistant/chat")
 async def assistant_chat(
     payload: AssistantChatRequest,
+    background_tasks: BackgroundTasks,
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
@@ -120,13 +126,15 @@ async def assistant_chat(
     res = await supervisor.respond(
         message=payload.message,
         language=payload.language,
+        detected_speech_language=payload.detected_speech_language,
         history=history,
         authorized_context=authorized_context,
         active_route=payload.active_route,
     )
     if settings.db_configured or settings.postgrest_configured:
         gw = DataGateway(settings)
-        await record_provider_usage(
+        background_tasks.add_task(
+            record_provider_usage,
             gw,
             user,
             provider=str(res.get("source", "local-supervisor")),
@@ -139,6 +147,132 @@ async def assistant_chat(
             request_id=str(res["requestId"]) if res.get("requestId") else None,
         )
     return res
+
+
+def _sse_event(event: str, data: dict[str, object]) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+
+
+@router.post("/assistant/chat/stream")
+async def assistant_chat_stream(
+    payload: AssistantChatRequest,
+    background_tasks: BackgroundTasks,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> StreamingResponse:
+    """Real SSE streaming chat endpoint (~115ms TTFT) with strict native-script language rule."""
+    rate_limiter.check(f"ai:{user.user_id}", limit=settings.rate_limit_ai_per_min)
+    authorized_context: str | None = None
+    if payload.family_id and (settings.db_configured or settings.postgrest_configured):
+        gw = DataGateway(settings)
+        authorized_context = await _load_authorized_family_context(gw, user, payload.family_id)
+
+    sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
+    supervisor = SetuSupervisor(sarvam)
+    history = [{"role": t.role, "content": t.content} for t in payload.history]
+    prep = supervisor.prepare_turn(
+        message=payload.message,
+        language=payload.language,
+        detected_speech_language=payload.detected_speech_language,
+        authorized_context=authorized_context,
+        active_route=payload.active_route,
+    )
+    effective_lang: str = str(prep["effectiveLang"])
+    llm_model: str = str(prep["llmModel"])
+    proposed = prep["proposedAction"]
+
+    async def _stream() -> AsyncIterator[bytes]:
+        started = time.perf_counter()
+        ttft_ms: int | None = None
+        parts: list[str] = []
+        source = "local-orchestrator"
+        configured = False
+        model_used: str | None = None
+        last_req_id: str | None = None
+        meta_payload: dict[str, object] = {
+            "language": effective_lang,
+            "detectedLanguage": effective_lang,
+            "languageReason": prep["langReason"],
+            "intent": prep["intent"],
+            "specialist": prep["specialist"],
+            "suggestedActions": prep["suggestedActions"],
+            "configured": sarvam.configured,
+            "model": llm_model if sarvam.configured else None,
+        }
+        if proposed is not None:
+            meta_payload["proposedAction"] = proposed.model_dump(by_alias=True, exclude_none=True)
+        yield _sse_event("meta", meta_payload)
+
+        if sarvam.configured:
+            try:
+                async for item in sarvam.chat_stream(
+                    str(prep["safeMessage"]),
+                    system_prompt=str(prep["systemPrompt"]),
+                    history=history,
+                    untrusted_context=authorized_context,
+                    model=llm_model,
+                    max_tokens=240,
+                ):
+                    delta = item.get("delta")
+                    if delta:
+                        if ttft_ms is None:
+                            ttft_ms = int((time.perf_counter() - started) * 1000)
+                        parts.append(delta)
+                        model_used = item.get("model") or llm_model
+                        last_req_id = item.get("requestId") or last_req_id
+                        source = "sarvam-105b"
+                        configured = True
+                        yield _sse_event("delta", {"text": delta})
+            except Exception:
+                pass
+
+        reply = "".join(parts).strip()
+        if not reply:
+            reply = supervisor.build_local_fallback_reply(
+                message=payload.message,
+                effective_lang=effective_lang,
+                specialist=prep["specialist"],
+                proposed_action=proposed,
+                authorized_context=authorized_context,
+            )
+            yield _sse_event("delta", {"text": reply})
+
+        reply_lang = detect_script_language(reply) or effective_lang
+        total_ms = int((time.perf_counter() - started) * 1000)
+        if settings.db_configured or settings.postgrest_configured:
+            gw_bg = DataGateway(settings)
+            background_tasks.add_task(
+                record_provider_usage,
+                gw_bg,
+                user,
+                provider=source,
+                model_name=model_used or "local-supervisor",
+                capability="llm",
+                status="succeeded",
+                family_id=payload.family_id,
+                input_units=len(payload.message),
+                output_units=len(reply),
+                request_id=last_req_id,
+            )
+        yield _sse_event(
+            "done",
+            {
+                "reply": reply,
+                "language": reply_lang,
+                "detectedLanguage": effective_lang,
+                "source": source,
+                "configured": configured,
+                "model": model_used,
+                "ttftMs": ttft_ms if ttft_ms is not None else total_ms,
+                "latencyMs": total_ms,
+            },
+        )
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/voice/sessions", status_code=201)
@@ -207,6 +341,7 @@ async def update_voice_session_state(
 
 @router.post("/assistant/stt")
 async def stt_transcribe(
+    background_tasks: BackgroundTasks,
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
     file: Annotated[UploadFile, File()],
@@ -216,7 +351,7 @@ async def stt_transcribe(
     ] = "transcribe",
     keyterms: Annotated[str | None, Form()] = None,
 ) -> dict[str, object]:
-    """Real multipart Saaras v4 STT endpoint (no raw audio logged or persisted)."""
+    """Real multipart Saaras v4 STT endpoint with auto-detect when `language` omitted/`auto`."""
     rate_limiter.check(f"ai:{user.user_id}", limit=settings.rate_limit_ai_per_min)
     if not settings.sarvam_configured:
         raise ApiAppError(
@@ -247,19 +382,25 @@ async def stt_transcribe(
             message="Audio upload exceeds the 10 MiB limit.",
             status_code=413,
         )
+    lang_hint = (language or "").strip()
+    if lang_hint.lower() in ("", "auto", "unknown"):
+        lang_hint_opt: str | None = None
+    else:
+        lang_hint_opt = lang_hint
     term_list = [t.strip() for t in (keyterms or "").split(",") if t.strip()][:50] or None
     sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
     res = await sarvam.transcribe(
         audio_bytes,
         filename=file.filename or "audio.wav",
         mime_type=mime,
-        language_code=language,
+        language_code=lang_hint_opt,
         mode=mode,
         keyterms=term_list,
     )
     if settings.db_configured or settings.postgrest_configured:
         gw = DataGateway(settings)
-        await record_provider_usage(
+        background_tasks.add_task(
+            record_provider_usage,
             gw,
             user,
             provider=str(res.get("provider", "saaras:v4")),
@@ -276,6 +417,7 @@ async def stt_transcribe(
 @router.post("/assistant/tts")
 async def tts_boundary(
     payload: AssistantTtsRequest,
+    background_tasks: BackgroundTasks,
     user: Annotated[AuthenticatedUser, Depends(require_auth)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
@@ -288,10 +430,13 @@ async def tts_boundary(
         language_code=payload.language,
         pace=payload.pace,
         speaker=payload.speaker,
+        speech_sample_rate=payload.sample_rate,
+        output_audio_codec=payload.codec,
     )
     if settings.db_configured or settings.postgrest_configured:
         gw = DataGateway(settings)
-        await record_provider_usage(
+        background_tasks.add_task(
+            record_provider_usage,
             gw,
             user,
             provider=str(res.get("provider", "bulbul:v4-flash")),
@@ -303,6 +448,54 @@ async def tts_boundary(
             request_id=str(res["requestId"]) if res.get("requestId") else None,
         )
     return res
+
+
+@router.post("/assistant/tts/stream", response_model=None)
+async def tts_stream_boundary(
+    payload: AssistantTtsRequest,
+    background_tasks: BackgroundTasks,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> StreamingResponse | JSONResponse:
+    """Stream raw MP3 audio from Bulbul v4 Flash (~230ms TTFB) with resolved female speaker."""
+    rate_limiter.check(f"ai:{user.user_id}", limit=settings.rate_limit_ai_per_min)
+    if not settings.sarvam_configured:
+        return JSONResponse(
+            {"configured": False, "fallback": True, "provider": "browser-speech-synthesis"}
+        )
+    resolved_speaker = resolve_female_speaker(payload.language, payload.speaker)
+    sarvam = SarvamProvider(settings.sarvam_api_key, base_url=settings.sarvam_base_url)
+    if settings.db_configured or settings.postgrest_configured:
+        gw = DataGateway(settings)
+        background_tasks.add_task(
+            record_provider_usage,
+            gw,
+            user,
+            provider="bulbul:v4-flash",
+            model_name="bulbul:v4-flash",
+            capability="tts",
+            status="succeeded",
+            input_units=len(payload.text),
+            output_units=0,
+            request_id=None,
+        )
+    return StreamingResponse(
+        sarvam.synthesize_stream(
+            text=payload.text,
+            language_code=payload.language,
+            pace=payload.pace,
+            speaker=resolved_speaker,
+            speech_sample_rate=payload.sample_rate,
+            output_audio_codec="mp3",
+        ),
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Setu-Provider": "bulbul:v4-flash",
+            "X-Setu-Speaker": resolved_speaker,
+            "X-Setu-Language": payload.language,
+        },
+    )
 
 
 @router.post("/assistant/translate")

@@ -137,6 +137,76 @@ async def list_my_consents(
     return {"items": items, "adapter": gw.active_mode}
 
 
+@router.get("/invitations")
+async def list_my_invitations(
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Return pending non-expired invitations addressed strictly to caller's verified email."""
+    gw = DataGateway(settings)
+    if gw.active_mode == "asyncpg":
+        items = await gw.select_rows(
+            user,
+            "family_invitations",
+            sql="SELECT * FROM public.get_my_pending_invitations()",
+            sql_params=(),
+        )
+        return {"items": items, "adapter": gw.active_mode}
+    result = await gw.call_rpc(
+        user,
+        "get_my_pending_invitations",
+        sql="SELECT * FROM public.get_my_pending_invitations()",
+        sql_params=(),
+        rest_body={},
+    )
+    items = list(result) if isinstance(result, list) else []
+    return {"items": items, "adapter": gw.active_mode}
+
+
+@router.post("/invitations/{invitation_id}/accept")
+async def accept_my_invitation(
+    invitation_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Accept a pending invitation addressed strictly to caller's verified email."""
+    rate_limiter.check(f"invite_accept:{user.user_id}", limit=15, window_seconds=3600)
+    iid = str(parse_uuid(invitation_id, field_name="invitation_id"))
+    gw = DataGateway(settings)
+    result = await gw.call_rpc(
+        user,
+        "accept_my_invitation",
+        sql="SELECT public.accept_my_invitation($1::uuid)",
+        sql_params=(iid,),
+        rest_body={"p_invitation_id": iid},
+    )
+    if isinstance(result, dict):
+        return result
+    return {"accepted": True, "invitation_id": iid, "result": result}
+
+
+@router.post("/invitations/{invitation_id}/decline")
+async def decline_my_invitation(
+    invitation_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Decline a pending invitation addressed strictly to caller's verified email."""
+    rate_limiter.check(f"invite_decline:{user.user_id}", limit=20, window_seconds=3600)
+    iid = str(parse_uuid(invitation_id, field_name="invitation_id"))
+    gw = DataGateway(settings)
+    result = await gw.call_rpc(
+        user,
+        "decline_my_invitation",
+        sql="SELECT public.decline_my_invitation($1::uuid)",
+        sql_params=(iid,),
+        rest_body={"p_invitation_id": iid},
+    )
+    if isinstance(result, dict):
+        return result
+    return {"declined": True, "invitation_id": iid, "result": result}
+
+
 @router.get("/privacy")
 async def get_privacy_preferences(
     user: Annotated[AuthenticatedUser, Depends(require_auth)],

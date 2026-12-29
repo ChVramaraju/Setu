@@ -107,6 +107,7 @@ async def _execute_job_payload(
             tts = await sarvam.synthesize(
                 text,
                 language_code=language_code,
+                pace=0.95,
                 output_audio_codec=output_codec,
             )
         except ApiAppError as exc:
@@ -125,6 +126,7 @@ async def _execute_job_payload(
 
         mime_type = str(tts.get("mimeType") or f"audio/{output_codec}")
         provider_name = str(tts.get("provider") or BULBUL_MODEL)
+        speaker_name = str(tts.get("speaker") or "")
         # Store generated audio ephemerally in a short-TTL Redis key so the API can
         # persist it to private Supabase Storage under the caller's RLS scope without
         # placing JWTs in Redis. NEVER mark status='completed' before persistence succeeds.
@@ -137,6 +139,7 @@ async def _execute_job_payload(
                     "mimeType": mime_type,
                     "byteLength": len(raw_bytes),
                     "provider": provider_name,
+                    "speaker": speaker_name,
                     "requestId": tts.get("requestId"),
                     "latencyMs": tts.get("latencyMs"),
                 }
@@ -148,6 +151,7 @@ async def _execute_job_payload(
                 "storyId": str(payload.get("storyId") or ""),
                 "sceneId": str(payload.get("sceneId") or ""),
                 "provider": provider_name,
+                "speaker": speaker_name,
                 "mimeType": mime_type,
                 "byteLength": len(raw_bytes),
                 "requestId": tts.get("requestId"),

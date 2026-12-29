@@ -302,14 +302,20 @@ def test_security_regressions_child_perms_story_jobs_and_safety_idor() -> None:
             assert r_notif.status_code == 404
 
         # Invitation strips token_hash even if PostgREST echoes it
-        with patch(
-            "app.api.v1.families.DataGateway.insert_row",
-            new=AsyncMock(
-                return_value={
-                    "id": "inv-1",
-                    "token_hash": "secret-digest",
-                    "recipient_name": "Nanna",
-                }
+        with (
+            patch(
+                "app.api.v1.families.DataGateway.select_rows",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch(
+                "app.api.v1.families.DataGateway.insert_row",
+                new=AsyncMock(
+                    return_value={
+                        "id": "inv-1",
+                        "token_hash": "secret-digest",
+                        "recipient_name": "Nanna",
+                    }
+                ),
             ),
         ):
             r_inv = client.post(

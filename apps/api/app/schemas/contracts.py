@@ -203,6 +203,7 @@ class AssistantChatRequest(CamelModel):
     session_id: str | None = Field(default=None, alias="sessionId")
     message: str = Field(min_length=1, max_length=4000)
     language: SupportedLocale = "en-IN"
+    detected_speech_language: str | None = Field(default=None, alias="detectedSpeechLanguage")
     family_id: str | None = Field(default=None, alias="familyId")
     active_route: str | None = Field(default=None, max_length=120, alias="activeRoute")
     history: list[AssistantChatTurn] = Field(default_factory=list, max_length=12)
@@ -229,8 +230,10 @@ class VoiceSessionUpdateRequest(CamelModel):
 class AssistantTtsRequest(CamelModel):
     text: str = Field(min_length=1, max_length=2500)
     language: SupportedLocale = "en-IN"
-    speaker: str | None = Field(default=None, max_length=40)
-    pace: float = Field(default=1.0, ge=0.5, le=2.0)
+    speaker: str | None = Field(default=None, max_length=64)
+    pace: float = Field(default=0.96, ge=0.5, le=2.0)
+    codec: Literal["wav", "mp3"] = "wav"
+    sample_rate: Literal[16000, 24000] = Field(default=24000, alias="sampleRate")
 
 
 class AssistantTranslateRequest(CamelModel):

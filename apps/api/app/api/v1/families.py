@@ -244,7 +244,41 @@ async def create_invitation(
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     expires_at = datetime.now(UTC) + timedelta(days=payload.expires_in_days)
 
+    normalized_email = str(payload.recipient_email).strip().lower()
     gw = DataGateway(settings)
+
+    # Guard against accidental duplicate pending invitations for the same normalized email.
+    existing_pending = await gw.select_rows(
+        user,
+        "family_invitations",
+        sql=(
+            "SELECT id, status, expires_at FROM public.family_invitations "
+            "WHERE family_id = $1::uuid AND lower(recipient_email) = $2 "
+            "AND status = 'pending' LIMIT 5"
+        ),
+        sql_params=(fid, normalized_email),
+        rest_params={
+            "family_id": f"eq.{fid}",
+            "recipient_email": f"ilike.{normalized_email}",
+            "status": "eq.pending",
+        },
+        rest_select="id,status,expires_at",
+    )
+    now_utc = datetime.now(UTC)
+    for ex in existing_pending:
+        raw_exp = str(ex.get("expires_at") or "")
+        try:
+            exp_dt = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+        except ValueError:
+            exp_dt = now_utc + timedelta(days=1)
+        if exp_dt > now_utc:
+            raise ApiAppError(
+                code="INVITATION_ALREADY_PENDING",
+                message="A pending invitation already exists for this email in your family.",
+                status_code=409,
+                retryable=False,
+            )
+
     row = await gw.insert_row(
         user,
         "family_invitations",
@@ -260,7 +294,7 @@ async def create_invitation(
             fid,
             user.user_id,
             payload.recipient_name,
-            str(payload.recipient_email),
+            normalized_email,
             payload.relationship,
             payload.role,
             token_hash,
@@ -270,7 +304,7 @@ async def create_invitation(
             "family_id": fid,
             "invited_by_user_id": user.user_id,
             "recipient_name": payload.recipient_name,
-            "recipient_email": str(payload.recipient_email),
+            "recipient_email": normalized_email,
             "relationship_label": payload.relationship,
             "role": payload.role,
             "token_hash": token_hash,
@@ -281,8 +315,66 @@ async def create_invitation(
     row.pop("token_hash", None)
     # Token is returned ONLY once at creation; only SHA-256 digest is stored in DB.
     row["inviteToken"] = raw_token
+    row["emailSent"] = False
+    row["emailDeliveryStatus"] = (
+        "awaiting_explicit_send_approval"
+        if settings.email_configured
+        else "email_provider_not_configured"
+    )
     row["deliveryConfirmedByBackend"] = False
     return row
+
+
+@router.post("/families/{family_id}/invitations/{invitation_id}/resend")
+async def resend_invitation(
+    family_id: str,
+    invitation_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Rotate token_hash and extend expiry for a pending/expired/rejected invitation."""
+    rate_limiter.check(f"invite_resend:{user.user_id}", limit=20, window_seconds=3600)
+    fid = str(parse_uuid(family_id, field_name="family_id"))
+    iid = str(parse_uuid(invitation_id, field_name="invitation_id"))
+    raw_token = secrets.token_urlsafe(24)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    expires_at = datetime.now(UTC) + timedelta(days=7)
+    gw = DataGateway(settings)
+    updated = await gw.update_rows(
+        user,
+        "family_invitations",
+        sql=(
+            "UPDATE public.family_invitations "
+            "SET token_hash = $3, expires_at = $4, status = 'pending' "
+            "WHERE family_id = $1::uuid AND id = $2::uuid AND status <> 'accepted' "
+            "RETURNING id, family_id, recipient_name, recipient_email, relationship_label, "
+            "role, status, expires_at, created_at"
+        ),
+        sql_params=(fid, iid, token_hash, expires_at),
+        rest_params={"family_id": f"eq.{fid}", "id": f"eq.{iid}", "status": "neq.accepted"},
+        rest_body={
+            "token_hash": token_hash,
+            "expires_at": expires_at.isoformat(),
+            "status": "pending",
+        },
+        rest_select=_INVITE_COLS,
+    )
+    if updated is None:
+        raise ApiAppError(
+            code="FORBIDDEN_OR_NOT_FOUND",
+            message="Invitation not found, already accepted, or caller lacks admin permission.",
+            status_code=404,
+        )
+    updated.pop("token_hash", None)
+    updated["inviteToken"] = raw_token
+    updated["emailSent"] = False
+    updated["emailDeliveryStatus"] = (
+        "awaiting_explicit_send_approval"
+        if settings.email_configured
+        else "email_provider_not_configured"
+    )
+    updated["deliveryConfirmedByBackend"] = False
+    return updated
 
 
 @router.patch("/families/{family_id}/invitations/{invitation_id}")
