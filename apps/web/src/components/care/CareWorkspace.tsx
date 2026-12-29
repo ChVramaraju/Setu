@@ -132,6 +132,26 @@ export function CareWorkspace() {
       showToast(res.error?.message || "Could not send reminder notification.", "caution");
       return;
     }
+    const notifRaw =
+      res.data && typeof res.data.notification === "object" && res.data.notification !== null
+        ? (res.data.notification as Record<string, unknown>)
+        : null;
+    if (notifRaw && typeof notifRaw.id === "string") {
+      usePortalStore.setState((prev) => ({
+        notifications: [
+          {
+            id: String(notifRaw.id),
+            category: "reminders",
+            title: String(notifRaw.title ?? "Family reminder"),
+            detail: String(notifRaw.detail ?? ""),
+            href: typeof notifRaw.href === "string" ? notifRaw.href : "/app/care",
+            read: false,
+            createdAt: String(notifRaw.created_at ?? new Date().toISOString()),
+          },
+          ...prev.notifications.filter((n) => n.id !== String(notifRaw.id)),
+        ],
+      }));
+    }
     showToast("In-app reminder notification sent to Activity bell.", "success");
   };
 

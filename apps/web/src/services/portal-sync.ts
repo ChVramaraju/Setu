@@ -222,6 +222,9 @@ function mapMemory(row: Row): MemoryEntry {
     originalLanguage: str(row.original_language, "en-IN") as SupportedLocale,
     originalText: str(row.original_text),
     translatedText: optStr(row.translated_text),
+    hasAudio: bool(row.has_audio, false),
+    audioAssetId: optStr(row.audio_asset_id),
+    audioMimeType: optStr(row.audio_mime_type),
     visibility: str(row.visibility, "family") === "private" ? "private" : "family",
     favorite: bool(row.favorite, false),
     tags: arrStr(row.tags),
@@ -376,10 +379,12 @@ function mapDocument(row: Row): DocumentRecord {
   const ext = (row.extraction && typeof row.extraction === "object"
     ? (row.extraction as Row)
     : null);
-  const srcRaw = ext ? str(ext.source, "local-extraction") : "local-extraction";
+  const jobProv = optStr(row.extraction_provider);
+  const srcRaw = jobProv ?? (ext ? str(ext.source, "local-extraction") : "local-extraction");
   const sourceLabel: DocumentRecord["sourceLabel"] =
     srcRaw === "sarvam-105b" ||
     srcRaw === "sarvam-vision" ||
+    srcRaw === "sarvam-vision+sarvam-105b" ||
     srcRaw === "local-pdf-text" ||
     srcRaw === "windows-local-ocr" ||
     srcRaw === "ocr-required"
@@ -998,6 +1003,59 @@ export async function remoteRequestAccountDeletion(
 
 export async function remoteListFunActivities() {
   return setuApiRequest<Row>("/api/v1/fun/activities");
+}
+
+export async function remoteUploadMemoryAudio(
+  familyId: string,
+  memoryId: string,
+  blob: Blob,
+  fileName = "memory-voice.webm",
+) {
+  const fd = new FormData();
+  fd.append("file", new File([blob], fileName, { type: blob.type || "audio/webm" }));
+  try {
+    const resp = await fetch(`/api/v1/families/${familyId}/memories/${memoryId}/audio`, {
+      method: "POST",
+      body: fd,
+    });
+    const data = (await resp.json().catch(() => null)) as Row | null;
+    if (!resp.ok || !data) {
+      return {
+        ok: false,
+        data: null,
+        error: {
+          code: typeof data?.code === "string" ? data.code : `HTTP_${resp.status}`,
+          message:
+            typeof data?.message === "string"
+              ? data.message
+              : "Could not upload voice memory audio.",
+          status: resp.status,
+          retryable: resp.status >= 500,
+        },
+      };
+    }
+    return { ok: true, data, error: null };
+  } catch {
+    return {
+      ok: false,
+      data: null,
+      error: {
+        code: "NETWORK_ERROR",
+        message: "Unable to upload memory audio right now.",
+        status: 502,
+        retryable: true,
+      },
+    };
+  }
+}
+
+export async function remoteGetMemoryAudioUrl(familyId: string, memoryId: string) {
+  return setuApiRequest<{
+    assetId?: string;
+    signedUrl?: string;
+    mimeType?: string;
+    expiresInSeconds?: number;
+  }>(`/api/v1/families/${familyId}/memories/${memoryId}/audio-url`);
 }
 
 export async function remoteCompareDocuments(documentAId: string, documentBId: string) {

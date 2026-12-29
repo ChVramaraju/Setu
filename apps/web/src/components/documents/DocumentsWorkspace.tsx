@@ -158,6 +158,7 @@ export function DocumentsWorkspace() {
         sourceLabel:
           srcRaw === "sarvam-105b" ||
           srcRaw === "sarvam-vision" ||
+          srcRaw === "sarvam-vision+sarvam-105b" ||
           srcRaw === "local-pdf-text" ||
           srcRaw === "windows-local-ocr" ||
           srcRaw === "ocr-required"

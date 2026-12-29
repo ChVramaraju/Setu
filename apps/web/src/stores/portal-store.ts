@@ -37,6 +37,7 @@ import {
   remoteUpdateCommitmentStatus,
   remoteUpdateMemory,
   remoteUpdateProfile,
+  remoteUploadMemoryAudio,
   STORY_STEP_LABELS,
 } from "@/services/portal-sync";
 import type {
@@ -551,6 +552,7 @@ export interface PortalStoreState extends PortalSnapshot {
     originalText: string;
     translatedText?: string;
     audioDataUrl?: string;
+    audioBlob?: Blob;
     imageUrl?: string;
     visibility: "family" | "private";
     tags: string[];
@@ -1435,6 +1437,39 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
           set({
             memories: get().memories.map((item) => (item.id === mem.id ? { ...item, id: serverId } : item)),
           });
+          if (input.audioBlob) {
+            void remoteUploadMemoryAudio(famId, serverId, input.audioBlob).then((up) => {
+              if (!up.ok) {
+                set({
+                  remoteSyncError:
+                    up.error?.message || "Memory text saved, but audio upload failed.",
+                });
+                return;
+              }
+              const signedUrl =
+                typeof up.data?.signedUrl === "string" ? up.data.signedUrl : undefined;
+              const assetObj =
+                up.data && typeof up.data.asset === "object" && up.data.asset !== null
+                  ? (up.data.asset as Record<string, unknown>)
+                  : null;
+              set({
+                remoteSyncError: null,
+                memories: get().memories.map((item) =>
+                  item.id === serverId
+                    ? {
+                        ...item,
+                        hasAudio: true,
+                        audioAssetId:
+                          assetObj && typeof assetObj.id === "string"
+                            ? assetObj.id
+                            : item.audioAssetId,
+                        audioDataUrl: signedUrl ?? item.audioDataUrl,
+                      }
+                    : item,
+                ),
+              });
+            });
+          }
         });
       });
     }

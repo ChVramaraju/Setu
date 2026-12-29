@@ -132,6 +132,9 @@ export interface MemoryEntry {
   originalText: string;
   translatedText?: string;
   audioDataUrl?: string;
+  hasAudio?: boolean;
+  audioAssetId?: string;
+  audioMimeType?: string;
   imageUrl?: string;
   visibility: "family" | "private";
   favorite?: boolean;
@@ -220,6 +223,7 @@ export interface DocumentRecord {
   sourceLabel:
     | "sarvam-105b"
     | "sarvam-vision"
+    | "sarvam-vision+sarvam-105b"
     | "local-extraction"
     | "local-pdf-text"
     | "windows-local-ocr"
