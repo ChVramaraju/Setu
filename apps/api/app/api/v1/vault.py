@@ -3,7 +3,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from app.core.auth import AuthenticatedUser, require_auth
@@ -21,6 +21,7 @@ from app.integrations.storage import (
     PrivateStorageAdapter,
     build_private_storage_key,
     is_private_family_object_key,
+    validate_upload_metadata,
 )
 from app.repositories.base import clamp_limit, parse_uuid
 from app.repositories.data_gateway import DataGateway
@@ -79,6 +80,42 @@ async def list_memories(
         },
         rest_select=_MEMORY_COLS,
     )
+    if items and (settings.db_configured or settings.postgrest_configured):
+        try:
+            assets = await gw.select_rows(
+                user,
+                "memory_assets",
+                sql=(
+                    "SELECT id, memory_id, asset_kind, mime_type, created_at "
+                    "FROM public.memory_assets "
+                    "WHERE family_id = $1::uuid AND asset_kind = 'audio' "
+                    "ORDER BY created_at DESC LIMIT 200"
+                ),
+                sql_params=(fid,),
+                rest_params={
+                    "family_id": f"eq.{fid}",
+                    "asset_kind": "eq.audio",
+                    "order": "created_at.desc",
+                    "limit": "200",
+                },
+                rest_select="id,memory_id,asset_kind,mime_type,created_at",
+            )
+            audio_by_mem: dict[str, dict[str, object]] = {}
+            for asset in assets:
+                mid_key = str(asset.get("memory_id", ""))
+                if mid_key and mid_key not in audio_by_mem:
+                    audio_by_mem[mid_key] = asset
+            for item in items:
+                hit = audio_by_mem.get(str(item.get("id", "")))
+                if hit:
+                    item["has_audio"] = True
+                    item["audio_asset_id"] = str(hit.get("id", ""))
+                    item["audio_mime_type"] = str(hit.get("mime_type", "audio/webm"))
+        except Exception as exc:
+            logger.warning(
+                "memory audio enrichment skipped",
+                extra={"context": {"errorType": type(exc).__name__}},
+            )
     return {"items": items, "adapter": gw.active_mode}
 
 
@@ -206,6 +243,182 @@ async def update_memory(
     return updated
 
 
+@router.post("/families/{family_id}/memories/{memory_id}/audio", status_code=201)
+async def upload_memory_audio(
+    family_id: str,
+    memory_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    file: Annotated[UploadFile, File()],
+) -> dict[str, object]:
+    """Upload a memory audio clip directly to private `setu-memories` under caller JWT & RLS."""
+    fid = str(parse_uuid(family_id, field_name="family_id"))
+    mid = str(parse_uuid(memory_id, field_name="memory_id"))
+    raw_bytes = await file.read(settings.storage_max_upload_bytes + 1)
+    file_name = (file.filename or "memory-voice.webm")[:255]
+    mime = (file.content_type or "audio/webm").split(";")[0].strip().lower()
+    if mime == "application/octet-stream" and file_name.lower().endswith(".webm"):
+        mime = "audio/webm"
+    validate_upload_metadata(
+        bucket="setu-memories",
+        mime_type=mime,
+        size_bytes=len(raw_bytes),
+        max_bytes=settings.storage_max_upload_bytes,
+    )
+    gw = DataGateway(settings)
+    owned = await gw.select_rows(
+        user,
+        "memories",
+        sql=(
+            "SELECT id, family_id, owner_user_id FROM public.memories "
+            "WHERE family_id = $1::uuid AND id = $2::uuid AND owner_user_id = $3::uuid"
+        ),
+        sql_params=(fid, mid, user.user_id),
+        rest_params={
+            "family_id": f"eq.{fid}",
+            "id": f"eq.{mid}",
+            "owner_user_id": f"eq.{user.user_id}",
+        },
+        rest_select="id,family_id,owner_user_id",
+    )
+    if not owned:
+        raise ApiAppError(
+            code="NOT_FOUND", message="Memory not found or unauthorized.", status_code=404
+        )
+    if not (settings.postgrest_configured and user.raw_token):
+        raise ApiAppError(
+            code="STORAGE_NOT_CONFIGURED",
+            message="Supabase Storage URL and publishable key are required.",
+            status_code=503,
+        )
+    storage_key = build_private_storage_key(
+        scope_id=fid,
+        owner_user_id=user.user_id,
+        file_name=file_name,
+        object_id=str(uuid.uuid4()),
+    )
+    storage = PrivateStorageAdapter(settings)
+    await storage.upload_object_as_user(
+        "setu-memories",
+        storage_key,
+        raw_bytes,
+        mime_type=mime,
+        user_jwt=user.raw_token,
+    )
+    try:
+        asset_row = await gw.insert_row(
+            user,
+            "memory_assets",
+            sql=(
+                "INSERT INTO public.memory_assets ("
+                "memory_id, family_id, owner_user_id, asset_kind, storage_bucket, "
+                "storage_key, mime_type, size_bytes) "
+                "VALUES ($1::uuid, $2::uuid, $3::uuid, 'audio', 'setu-memories', $4, $5, $6) "
+                "RETURNING id, memory_id, family_id, owner_user_id, asset_kind, storage_bucket, "
+                "storage_key, mime_type, size_bytes, created_at"
+            ),
+            sql_params=(mid, fid, user.user_id, storage_key, mime, len(raw_bytes)),
+            rest_body={
+                "memory_id": mid,
+                "family_id": fid,
+                "owner_user_id": user.user_id,
+                "asset_kind": "audio",
+                "storage_bucket": "setu-memories",
+                "storage_key": storage_key,
+                "mime_type": mime,
+                "size_bytes": len(raw_bytes),
+            },
+            rest_select=(
+                "id,memory_id,family_id,owner_user_id,asset_kind,storage_bucket,"
+                "storage_key,mime_type,size_bytes,created_at"
+            ),
+        )
+    except Exception:
+        # Avoid orphaned storage object if metadata insert fails.
+        try:
+            await storage.delete_object_as_user(
+                "setu-memories", storage_key, user_jwt=user.raw_token
+            )
+        except Exception:
+            pass
+        raise
+    signed_url = await storage.create_signed_download_url_as_user(
+        "setu-memories", storage_key, user_jwt=user.raw_token, expires_in_seconds=600
+    )
+    return {
+        "asset": asset_row,
+        "signedUrl": signed_url,
+        "mimeType": mime,
+        "bucket": "setu-memories",
+        "expiresInSeconds": 600 if signed_url else None,
+    }
+
+
+@router.get("/families/{family_id}/memories/{memory_id}/audio-url")
+async def get_memory_audio_url(
+    family_id: str,
+    memory_id: str,
+    user: Annotated[AuthenticatedUser, Depends(require_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    """Mint a short-lived signed playback URL for an authorized memory audio clip."""
+    fid = str(parse_uuid(family_id, field_name="family_id"))
+    mid = str(parse_uuid(memory_id, field_name="memory_id"))
+    gw = DataGateway(settings)
+    assets = await gw.select_rows(
+        user,
+        "memory_assets",
+        sql=(
+            "SELECT id, storage_bucket, storage_key, mime_type "
+            "FROM public.memory_assets "
+            "WHERE family_id = $1::uuid AND memory_id = $2::uuid AND asset_kind = 'audio' "
+            "ORDER BY created_at DESC LIMIT 1"
+        ),
+        sql_params=(fid, mid),
+        rest_params={
+            "family_id": f"eq.{fid}",
+            "memory_id": f"eq.{mid}",
+            "asset_kind": "eq.audio",
+            "order": "created_at.desc",
+            "limit": "1",
+        },
+        rest_select="id,storage_bucket,storage_key,mime_type",
+    )
+    if not assets:
+        raise ApiAppError(
+            code="NOT_FOUND",
+            message="No audio attached to this memory.",
+            status_code=404,
+        )
+    asset = assets[0]
+    bucket = str(asset.get("storage_bucket") or "setu-memories")
+    key = str(asset.get("storage_key") or "")
+    mime_type = str(asset.get("mime_type") or "audio/webm")
+    if not (settings.postgrest_configured and user.raw_token):
+        raise ApiAppError(
+            code="STORAGE_NOT_CONFIGURED",
+            message="Supabase Storage is not configured.",
+            status_code=503,
+        )
+    storage = PrivateStorageAdapter(settings)
+    signed_url = await storage.create_signed_download_url_as_user(
+        bucket, key, user_jwt=user.raw_token, expires_in_seconds=600
+    )
+    if not signed_url:
+        raise ApiAppError(
+            code="AUDIO_UNAVAILABLE",
+            message="Could not generate a playback URL for this memory audio.",
+            status_code=404,
+        )
+    return {
+        "assetId": str(asset.get("id", "")),
+        "signedUrl": signed_url,
+        "mimeType": mime_type,
+        "bucket": bucket,
+        "expiresInSeconds": 600,
+    }
+
+
 @router.delete("/families/{family_id}/memories/{memory_id}")
 async def delete_memory(
     family_id: str,
@@ -216,6 +429,30 @@ async def delete_memory(
     fid = str(parse_uuid(family_id, field_name="family_id"))
     mid = str(parse_uuid(memory_id, field_name="memory_id"))
     gw = DataGateway(settings)
+    # Capture owner-scoped storage keys before ON DELETE CASCADE removes memory_assets.
+    assets = await gw.select_rows(
+        user,
+        "memory_assets",
+        sql=(
+            "SELECT storage_bucket, storage_key FROM public.memory_assets "
+            "WHERE family_id = $1::uuid AND memory_id = $2::uuid AND owner_user_id = $3::uuid"
+        ),
+        sql_params=(fid, mid, user.user_id),
+        rest_params={
+            "family_id": f"eq.{fid}",
+            "memory_id": f"eq.{mid}",
+            "owner_user_id": f"eq.{user.user_id}",
+        },
+        rest_select="storage_bucket,storage_key",
+    )
+    keys_to_clean = [
+        str(a["storage_key"])
+        for a in assets
+        if isinstance(a.get("storage_key"), str)
+        and is_private_family_object_key(
+            str(a["storage_key"]), family_id=fid, owner_user_id=user.user_id
+        )
+    ]
     deleted = await gw.delete_rows(
         user,
         "memories",
@@ -227,7 +464,12 @@ async def delete_memory(
         raise ApiAppError(
             code="NOT_FOUND", message="Memory not found or unauthorized.", status_code=404
         )
-    return {"deleted": True, "id": mid}
+    storage_cleanup: dict[str, object] = {"status": "none", "deletedKeys": [], "failedKeys": []}
+    if keys_to_clean and settings.postgrest_configured and user.raw_token:
+        storage_cleanup = await PrivateStorageAdapter(settings).delete_objects_as_user(
+            "setu-memories", keys_to_clean, user_jwt=user.raw_token
+        )
+    return {"deleted": True, "id": mid, "storageCleanup": storage_cleanup}
 
 
 @router.get("/families/{family_id}/stories")

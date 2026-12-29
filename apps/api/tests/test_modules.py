@@ -115,14 +115,20 @@ def test_document_extraction_and_grounded_qa() -> None:
         "Renewal due on 15/03/2027. Annual premium ₹18,500.",
     )
     assert extracted["category"] == "insurance"
-    assert "15/03/2027" in extracted["detectedDates"]
-    assert any("18,500" in a for a in extracted["detectedAmounts"])
+    dates = extracted["detectedDates"]
+    amounts = extracted["detectedAmounts"]
+    assert isinstance(dates, list)
+    assert isinstance(amounts, list)
+    date_list = [str(d) for d in dates]
+    amount_list = [str(a) for a in amounts]
+    assert "15/03/2027" in date_list
+    assert any("18,500" in a for a in amount_list)
     qa = answer_document_question_locally(
         "When is it due?",
         file_name="Health_Insurance_Policy.pdf",
         summary=str(extracted["summary"]),
-        detected_dates=list(extracted["detectedDates"]),
-        detected_amounts=list(extracted["detectedAmounts"]),
+        detected_dates=date_list,
+        detected_amounts=amount_list,
     )
     assert "15/03/2027" in str(qa["answer"])
 

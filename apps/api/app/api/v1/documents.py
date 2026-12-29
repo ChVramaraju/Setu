@@ -85,10 +85,41 @@ async def list_documents(
                 rest_select=_EXT_COLS,
             )
             by_doc = {str(e.get("document_id", "")): e for e in exts}
+            job_provider_by_doc: dict[str, str] = {}
+            try:
+                jobs = await gw.select_rows(
+                    user,
+                    "document_extraction_jobs",
+                    sql=(
+                        "SELECT document_id, provider, status, created_at "
+                        "FROM public.document_extraction_jobs "
+                        "ORDER BY created_at DESC LIMIT 200"
+                    ),
+                    rest_params={"order": "created_at.desc", "limit": "200"},
+                    rest_select="document_id,provider,status,created_at",
+                )
+                for job in jobs:
+                    jdid = str(job.get("document_id", ""))
+                    jprov = job.get("provider")
+                    if (
+                        jdid
+                        and jdid not in job_provider_by_doc
+                        and isinstance(jprov, str)
+                        and jprov
+                    ):
+                        job_provider_by_doc[jdid] = jprov
+            except Exception as exc:
+                logger.warning(
+                    "document extraction job enrichment skipped",
+                    extra={"context": {"errorType": type(exc).__name__}},
+                )
             for item in items:
-                ext = by_doc.get(str(item.get("id", "")))
+                doc_id_str = str(item.get("id", ""))
+                ext = by_doc.get(doc_id_str)
                 if ext:
                     item["extraction"] = ext
+                if doc_id_str in job_provider_by_doc:
+                    item["extraction_provider"] = job_provider_by_doc[doc_id_str]
         except Exception as exc:
             logger.warning(
                 "document extraction enrichment skipped",
@@ -381,7 +412,16 @@ async def extract_uploaded_file(
         "document_extraction",
         {"documentId": did, "fileName": file_name, "textPreview": text[:2000]},
     )
-    job_provider = "sarvam-vision" if ocr_job_id else text_source
+    if text_source == "sarvam-vision" and summary_source == "sarvam-105b":
+        job_provider = "sarvam-vision+sarvam-105b"
+    elif ocr_job_id or text_source == "sarvam-vision":
+        job_provider = "sarvam-vision"
+    elif summary_source != text_source and sarvam.configured and text.strip():
+        job_provider = "sarvam-105b"
+    elif extracted.get("source") == "sarvam-105b":
+        job_provider = "sarvam-105b"
+    else:
+        job_provider = text_source
     # Schema CHECK allows: queued | processing | succeeded | failed | cancelled.
     job_status = "succeeded" if text.strip() else "queued"
     # Schema CHECK allows: sarvam-vision | local-extraction | illustrative-demo.
