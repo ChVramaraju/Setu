@@ -3,7 +3,6 @@
 Setu deploys as **three isolated cloud platforms** connected over HTTPS, caller-JWT headers, and Railway private networking.
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522', 'clusterBkg': '#081522', 'clusterBorder': '#D6A45F'}}}%%
 flowchart LR
     User["End Users<br/>(Desktop & Mobile HTTPS)"] --> V["Vercel Hobby<br/>setu-flame.vercel.app<br/>Node 22.x · iad1"]
     V -->|"BFF /api/v1/* + Bearer JWT"| API["Railway: setu-api<br/>setu-api-production-2cac4a1a.up.railway.app<br/>Southeast Asia (Singapore)"]

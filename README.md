@@ -90,19 +90,19 @@ Families separated by cities, countries, languages, and digital comfort face rec
 
 Every status below reflects the **actual verified state of commit `0afc35d` deployed in production**:
 
-| # | Capability | What Users Do | Behind the Scenes (Real Code) | AI / Provider | Status |
-| :-: | --- | --- | --- | --- | :---: |
-| **A** | **Setu Voice Companion** (`Talk to Setu`) | Open the persistent assistant anywhere; talk or type in 10 locales; auto-detected script; streaming replies & warm female speech | `SetuSupervisor` routes turns across 6 internal specialists (`general_companion`, `scam_shield`, `document_companion`, `storyworld`, `memory_commitment`, `reminder_briefing`) with confirmation-gated action proposals | `sarvam-105b-conversations` / `sarvam-105b` (SSE), `bulbul:v4-flash` TTS (female locale voices), `saaras:v4` STT | **Chat & TTS Production-Verified**; live mic STT *Implemented, Not Prod-Verified* |
-| **B** | **Family Connect** | Create a family circle, view members on an interactive constellation, send/manage recipient-scoped invitations, exchange messages | Role-aware RLS (`admin`, `adult`, `guardian`, `caregiver`, `trusted`, `child`), atomic `accept_family_invitation` RPC & recipient-scoped `GET /api/v1/me/invitations` (migration `000010`) | `mayura:v1` translation endpoint wired (`POST /api/v1/assistant/translate`) | **Production-Verified** (read/invites/RBAC); auto-translate label cleanup pending |
-| **C** | **Family Memory & Commitments** | Track promises, reschedule/cancel deadlines, attach follow-up events | `commitments` & `commitment_events` with PostgreSQL RLS and optimistic reconciliation | Supervisor proposes confirmation-gated commitments | **Verified Locally & API Live** |
-| **D** | **Pre-Call Briefing** | Ask *"What should I know before calling home?"* or view `/app/briefing` | `GET /api/v1/families/{family_id}/briefing` aggregates pending commitments, reminders, events, and stories; optional Bulbul audio readout w/ browser `SpeechSynthesis` fallback | `bulbul:v4-flash` streaming audio | **Production-Loaded & Local E2E Verified** |
-| **E** | **Scam Shield** | Paste suspicious SMS, links, or messages for cautious risk analysis | Digit/OTP/PIN/card redaction (`redact_sensitive_payload`) **before** storage or LLM call; URL heuristic inspection + non-verdict disclaimer; SHA-256 hash stored | `sarvam-105b` + deterministic heuristic fallback | **Production-Verified** (`HIGH RISK`, `[REDACTED]`) |
-| **F** | **Smart Document Companion** | Upload PDFs/images or paste bills/policies; get plain-language summaries, dates, amounts, advisor questions, comparisons, and Q&A | Private caller-JWT upload to `setu-documents`, `pypdf` / Sarvam Vision `/doc-ai/v1/` lifecycle, Redis `document_extraction` job, signed download URL, localized `/ask` | `sarvam-105b`, `sarvam-vision` (`/doc-ai/v1/job/parse`), `pypdf` | **Text Bill + Worker + Signed URL Production-Verified**; scanned image Vision *Not Prod-Verified* |
-| **G** | **Family Memory Vault** | Save original-language stories/recipes with separate translations, tags, favorites, inline edit, and private audio clips | `memories` + `memory_assets` in private `setu-memories` bucket under caller-JWT RLS; compensating Storage delete | Preserves original text untouched | **Local E2E Verified** (incl. audio upload/playback); Prod GET verified |
-| **H** | **StoryWorld** | Record/write an elder's story, preserve original text, translate, generate 3–4 faithful scenes, synthesize narration, play storybook | 7-step job tracker (`story_processing_jobs`), Redis queue → `setu-worker` (`story_processing` + `narration_generation`), ephemeral audio key → API persists to `setu-storyworld` under caller JWT | `saaras:v4`, `mayura:v1`, `sarvam-105b`, `bulbul:v4-flash` | **Production-Verified** *(uses **motion-illustrated fallback**, NOT generated video)* |
-| **I** | **Family Care & Reminders** | Manage shared calendar events, commitments, in-app reminders, and Activity bell notifications | `reminders`, `family_events`, `notifications` (`category='reminders'`), instant unread bell prepend on `POST .../deliver` | Deterministic scheduling (in-app only) | **Reminders CRUD Production-Verified**; `Send now` bell verified locally |
-| **J** | **Family Fun & Quizzes** | Browse age-friendly quizzes, cultural prompts, and shared family activities | `GET /api/v1/fun/activities` returns structured activity library | Curated activity catalog | **Local E2E & API Live** |
-| **K** | **Accessibility & Multilingual** | 10 Indian/English locales, large-text mode, simplified mode, reduced motion, keyboard & ARIA controls, privacy/export/deletion requests | `user_preferences`, `consent_records`, `POST /api/v1/me/export-requests`, `POST /api/v1/me/deletion-requests` | Verified female `bulbul:v4-flash` voice IDs per locale | **UI & Preferences Live**; `Resend` email unset |
+| # | Capability | How It Works | AI / Models | Status |
+| :-: | --- | --- | --- | :---: |
+| **A** | **Setu Voice Companion** | Persistent `Talk to Setu` assistant in 10 locales; `SetuSupervisor` routes across 6 internal specialists with confirmation-gated proposals | `sarvam-105b-conversations`, `bulbul:v4-flash` (female voices), `saaras:v4` | Chat & TTS **Prod-Verified**; mic STT *Not Prod-Verified* |
+| **B** | **Family Connect** | Family circle constellation, RBAC (`admin` to `child`), recipient-scoped invites (`000010`), messages | `mayura:v1` translate wired | **Prod-Verified** (RBAC & invites) |
+| **C** | **Memory & Commitments** | Track, reschedule, and cancel promises (`commitments`, `commitment_events`) with RLS | Supervisor proposes actions | **Local E2E & API Live** |
+| **D** | **Pre-Call Briefing** | Summarizes pending promises, events, reminders, and stories before calling home; optional spoken readout | `bulbul:v4-flash` + browser fallback | **Prod-Loaded & Local E2E** |
+| **E** | **Scam Shield** | Redacts OTP/PIN/CVV/4+ digits before storage or LLM; URL heuristics + non-verdict disclaimer + `SHA-256` hash | `sarvam-105b` + heuristics | **Prod-Verified** (`HIGH RISK`, `[REDACTED]`) |
+| **F** | **Document Companion** | Private `setu-documents` upload, `pypdf` / Sarvam Vision OCR, Redis extraction job, signed download, localized `/ask` | `sarvam-105b`, `sarvam-vision`, `pypdf` | Text bill **Prod-Verified**; Vision *Not Prod-Verified* |
+| **G** | **Memory Vault** | Preserves original text untouched alongside optional translation, tags, and `setu-memories` voice clips | Original preserved | **Local E2E** (Prod GET `200`) |
+| **H** | **StoryWorld** | 7-step job tracker, 3-4 faithful scenes, `setu-worker` Bulbul narration, private `setu-storyworld` WAV playback | `saaras:v4`, `mayura:v1`, `sarvam-105b`, `bulbul:v4-flash` | **Prod-Verified** *(motion-illustrated, not video)* |
+| **I** | **Care & Reminders** | Shared events, commitments, in-app reminders, and Activity bell updates | Deterministic scheduling | CRUD **Prod-Verified**; bell local E2E |
+| **J** | **Family Fun** | Age-friendly quizzes, cultural prompts, and shared activities (`GET /api/v1/fun/activities`) | Curated library | **Local E2E & API Live** |
+| **K** | **Accessibility & Privacy** | 10 Indian/English locales, large text, simplified mode, reduced motion, consents, export/deletion requests | Female Bulbul IDs per locale | **UI & API Live**; email unset |
 
 <div align="center">
   <img src="apps/web/public/images/landing/storyworld-grandmother.jpg" alt="StoryWorld — Turning elders' stories into illustrated memories" width="49%" />
@@ -145,7 +145,6 @@ See [docs/product/PORTALS_AND_FEATURES.md](docs/product/PORTALS_AND_FEATURES.md)
 ### 1. Google OAuth PKCE Sign-In & Session Flow
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'actorBkg': '#10243A', 'actorBorder': '#D6A45F', 'actorTextColor': '#F3E7D4', 'signalColor': '#F4D69A', 'signalTextColor': '#F3E7D4', 'noteBkgColor': '#1C344B', 'noteTextColor': '#F3E7D4', 'noteBorderColor': '#C87958'}}}%%
 sequenceDiagram
     actor User
     participant Web as Next.js App & BFF
@@ -170,7 +169,6 @@ sequenceDiagram
 ### 2. Multilingual Voice Turn (`Talk to Setu` — Telugu / Hindi / English / 7 more)
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'actorBkg': '#10243A', 'actorBorder': '#D6A45F', 'actorTextColor': '#F3E7D4', 'signalColor': '#F4D69A', 'signalTextColor': '#F3E7D4'}}}%%
 sequenceDiagram
     actor User
     participant UI as VoiceSessionOverlay
@@ -200,22 +198,21 @@ sequenceDiagram
 ### 3. StoryWorld Async Processing & Narration Pipeline
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522'}}}%%
 flowchart LR
-    U["Elder / Family<br/>(StoryWorld UI)"] -->|"1. POST /stories"| API["FastAPI API"]
-    API -->|"2. Insert story +<br/>7-step job rows"| DB[("Supabase PostgreSQL<br/>(RLS enforced)")]
-    U -->|"3. POST /process"| API
-    API -->|"4. Translate + draft<br/>3-4 faithful scenes"| S105["Sarvam 105B"]
-    API -->|"5. RPUSH story_processing"| R[("Railway Redis 8.2<br/>(private only)")]
-    R -->|"BLPOP"| W["setu-worker<br/>(python -m app.worker)"]
-    W -->|"6. Complete job"| R
-    U -->|"7. Generate / Retry<br/>Narration (Bulbul)"| API
-    API -->|"8. RPUSH narration_generation<br/>(consent required)"| R
-    W -->|"9. Bulbul v4 Flash TTS"| TTS["Sarvam Bulbul"]
-    W -->|"10. Ephemeral Redis key<br/>(TTL 300s, no JWT in Redis)"| R
-    API -->|"11. Consume bytes & upload<br/>under caller JWT"| ST[("Private Bucket:<br/>setu-storyworld")]
-    U -->|"12. GET /narration-audio"| API
-    API -->|"Short-lived signed URL"| U
+    U[StoryWorld UI] -->|1. POST stories| API[FastAPI API]
+    API -->|2. Save story and jobs| DB[(Supabase PostgreSQL)]
+    U -->|3. POST process| API
+    API -->|4. Translate and draft scenes| S105[Sarvam 105B]
+    API -->|5. RPUSH story_processing| R[(Redis 8.2 Private)]
+    R -->|BLPOP| W[setu-worker]
+    W -->|6. Mark completed| R
+    U -->|7. Generate Narration| API
+    API -->|8. RPUSH narration_generation| R
+    W -->|9. Synthesize WAV| TTS[Bulbul v4 Flash]
+    W -->|10. Store 300s ephemeral key| R
+    API -->|11. Upload via caller JWT| ST[(setu-storyworld Bucket)]
+    U -->|12. Play narration-audio| API
+    API -->|Signed URL| U
 ```
 
 More journeys (Document Companion, Scam Shield, Family Invitations, Care & Reminders) live in [docs/product/USER_FLOWS.md](docs/product/USER_FLOWS.md).
@@ -225,46 +222,45 @@ More journeys (Document Companion, Scam Shield, Family Invitations, Care & Remin
 ## System Architecture
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522', 'clusterBkg': '#081522', 'clusterBorder': '#D6A45F'}}}%%
 flowchart TB
-    subgraph Client["User Browser (Desktop / Mobile)"]
-        UI["Next.js 16 + React 19 UI<br/>Midnight Embrace Design System"]
+    subgraph Client[Browser Client]
+        UI[Next.js 16 and React 19 UI]
     end
 
-    subgraph Vercel["Vercel Hobby (Node 22.x · iad1)"]
-        APP["App Router Pages (29 routes)"]
-        AUTH["Auth Route Handlers<br/>/api/auth/* & /auth/callback<br/>HttpOnly PKCE Cookies"]
-        BFF["BFF Proxy<br/>/api/v1/[...path]<br/>Token Refresh + Clock-Skew Guard"]
+    subgraph Vercel[Vercel Hobby - Node 22.x]
+        APP[App Router - 29 Pages]
+        AUTH[Auth Route Handlers and PKCE Cookies]
+        BFF[BFF Proxy - api/v1]
     end
 
-    subgraph Railway["Railway — Isolated Setu Project (Singapore)"]
-        API["setu-api (FastAPI · 0.0.0.0:8080)<br/>111 /api/v1 endpoints + /health/*<br/>SetuSupervisor (6 specialists)"]
-        REDIS[("setu-redis (Redis 8.2.13)<br/>Private Internal Network Only<br/>setu:jobs:queue + DLQ")]
-        WORKER["setu-worker (python -m app.worker)<br/>Retries (max 3) + PermanentJobError"]
+    subgraph Railway[Railway - Isolated Setu Project]
+        API[setu-api - FastAPI 111 Endpoints]
+        REDIS[(setu-redis - Redis 8.2 Private)]
+        WORKER[setu-worker - Async Queue Consumer]
     end
 
-    subgraph Supabase["Supabase Cloud — setu-dev (ap-south-1)"]
-        SBA["Supabase Auth<br/>ES256 JWKS · Google OAuth · Email"]
-        PG[("PostgreSQL 17 + PostgREST<br/>36 tables · 71 active RLS policies")]
-        ST[("4 Private Storage Buckets<br/>setu-memories · setu-voice<br/>setu-documents · setu-storyworld")]
+    subgraph Supabase[Supabase Cloud - setu-dev]
+        SBA[Supabase Auth - ES256 JWKS]
+        PG[(PostgreSQL 17 - 36 Tables and RLS)]
+        ST[(4 Private Storage Buckets)]
     end
 
-    subgraph AI["Sarvam AI Platform (Server-Side Key Only)"]
-        SV["Saaras v4 (STT)<br/>Bulbul v4 Flash (TTS)<br/>Mayura v1 / sarvam-translate:v1<br/>Sarvam 105B / Vision (/doc-ai/v1/)"]
+    subgraph AI[Sarvam AI - Server-Side Key Only]
+        SV[Saaras, Bulbul, Mayura, 105B, Vision]
     end
 
     UI --> APP
     UI --> AUTH
     UI --> BFF
     AUTH --> SBA
-    BFF -->|"Bearer JWT"| API
-    API -->|"JWKS ES256/RS256"| SBA
-    API -->|"Caller JWT + RLS"| PG
-    API -->|"Caller JWT + RLS"| ST
-    API -->|"RPUSH / Lock / Poll"| REDIS
-    REDIS -->|"BLPOP"| WORKER
-    WORKER -->|"Bulbul TTS"| SV
-    API -->|"Server-side API key"| SV
+    BFF -->|Bearer JWT| API
+    API -->|JWKS Verify| SBA
+    API -->|Caller JWT and RLS| PG
+    API -->|Caller JWT and RLS| ST
+    API -->|RPUSH and Lock| REDIS
+    REDIS -->|BLPOP| WORKER
+    WORKER -->|Bulbul TTS| SV
+    API -->|Server-Side Key| SV
 ```
 
 Read the full deep dive in [docs/architecture/SYSTEM_ARCHITECTURE.md](docs/architecture/SYSTEM_ARCHITECTURE.md).
