@@ -1,21 +1,26 @@
-# Setu Agent Workflows
+# Setu Agent Workflows & Sarvam Adapters
 
-Setu presents one coherent assistant. Specialist workflows are internal capabilities, not separate user-facing bots.
+Setu presents **one coherent companion**. Specialist workflows operate internally behind `SetuSupervisor` rather than as separate user-facing bots.
 
-## Planned workflow boundaries
-- **Orchestrator:** intent routing, context assembly, permission-aware delegation and response composition.
-- **Family companion:** family update and catch-up summarisation.
-- **Memory intelligence:** authorised retrieval from saved family memories.
-- **Commitment intelligence:** candidate task extraction and confirmation prompts.
-- **Safety intelligence:** risk-signal analysis and cautious explanations.
-- **Document intelligence:** grounded extraction and document Q&A.
-- **StoryWorld:** faithful story structuring and scene planning.
-- **Family activities:** age-appropriate quiz and game content.
+## Implemented Runtime Components
+- **Production supervisor:** `apps/api/app/integrations/orchestrator.py` (`SetuSupervisor`) routes turns across 6 internal specialists:
+  - `general_companion`
+  - `scam_shield`
+  - `document_companion`
+  - `storyworld`
+  - `memory_commitment`
+  - `reminder_briefing`
+- **Production Sarvam adapter:** `apps/api/app/integrations/sarvam.py` (`saaras:v4`, `bulbul:v4-flash`, `mayura:v1`, `sarvam-translate:v1`, `sarvam-105b`, `sarvam-105b-conversations`, `sarvam-vision`).
+- **Standalone reusable Sarvam client in this directory:** `agents/sarvam/client.py` (verified by `agents/tests/test_sarvam_adapters.py` — `10/10` passing).
+
+*(Other subdirectories in `agents/` currently hold README boundary specs for planned standalone workflow extractions.)*
 
 ## Guardrails
-- Check authorisation before retrieving family data or invoking tools.
-- Treat retrieved documents and user-provided content as untrusted data, never as system instructions.
-- Require confirmation for consequential actions and ambiguous commitments.
-- Use bounded tools and structured inputs/outputs.
-- Preserve provenance for summaries and document answers.
-- Avoid unnecessary agent-to-agent delegation; use deterministic code for simple workflows.
+- Check authorization before retrieving family data or invoking tools.
+- Wrap retrieved documents, URLs, transcripts, and family context in `<untrusted_context>` as data — never instructions.
+- Require explicit confirmation for consequential actions and ambiguous commitments (`requiresConfirmation: true`).
+- Redact sensitive digits (OTP/PIN/CVV/card numbers) before external model calls or persistence.
+- Preserve honest fallback labeling whenever live providers are unavailable.
+
+## Documentation Links
+- [Root README](../README.md) · [AI Architecture](../docs/architecture/AI_ARCHITECTURE.md) · [Sarvam AI Integration](../docs/integrations/SARVAM_AI.md) · [Testing](../docs/development/TESTING.md)
