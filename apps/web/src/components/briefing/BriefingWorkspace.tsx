@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -12,11 +12,16 @@ import {
   Volume2,
 } from "lucide-react";
 import { usePortalContext } from "@/components/portal/PortalContext";
+import {
+  playSetuBriefingAudio,
+  type BriefingAudioHandle,
+} from "@/lib/assistant/briefing-audio";
 import { buildPreCallBriefing } from "@/lib/portal/heuristics";
 import { usePortalStore } from "@/stores/portal-store";
 
 export function BriefingWorkspace() {
-  const { basePath } = usePortalContext();
+  const { demoMode, basePath } = usePortalContext();
+  const remoteSyncActive = usePortalStore((s) => s.remoteSyncActive);
   const family = usePortalStore((s) => s.family);
   const members = usePortalStore((s) => s.members);
   const invitations = usePortalStore((s) => s.invitations);
@@ -33,7 +38,11 @@ export function BriefingWorkspace() {
   const toggleCommitmentStatus = usePortalStore((s) => s.toggleCommitmentStatus);
 
   const [speaking, setSpeaking] = useState(false);
+  const [audioSource, setAudioSource] = useState<"sarvam-bulbul" | "browser-speech" | null>(null);
   const [tick, setTick] = useState(0);
+  const audioHandleRef = useRef<BriefingAudioHandle | null>(null);
+
+  useEffect(() => () => audioHandleRef.current?.stop(), []);
 
   const items = useMemo(() => {
     void tick;
@@ -70,9 +79,9 @@ export function BriefingWorkspace() {
   ]);
 
   const handlePlay = () => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     if (speaking) {
-      window.speechSynthesis.cancel();
+      audioHandleRef.current?.stop();
+      audioHandleRef.current = null;
       setSpeaking(false);
       return;
     }
@@ -80,14 +89,16 @@ export function BriefingWorkspace() {
       items.length > 0
         ? `Before you call home: ${items.map((i) => `${i.title}. ${i.detail}`).join(" ")}`
         : "No pending briefing items yet.";
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = settings.preferredLanguage;
-    u.rate = 0.96;
-    u.onend = () => setSpeaking(false);
-    u.onerror = () => setSpeaking(false);
     setSpeaking(true);
-    window.speechSynthesis.speak(u);
+    audioHandleRef.current = playSetuBriefingAudio(text, {
+      locale: settings.preferredLanguage,
+      useServerTts: !demoMode && remoteSyncActive,
+      onSource: (src) => setAudioSource(src),
+      onDone: () => {
+        audioHandleRef.current = null;
+        setSpeaking(false);
+      },
+    });
   };
 
   return (
@@ -121,7 +132,13 @@ export function BriefingWorkspace() {
         <div className="flex gap-2">
           <button type="button" onClick={handlePlay} className="landing-cta-gold min-h-10 px-4 text-xs">
             {speaking ? <Square className="h-3.5 w-3.5 fill-current" /> : <Volume2 className="h-4 w-4" />}
-            <span>{speaking ? "Stop audio" : "Play aloud"}</span>
+            <span>
+              {speaking
+                ? audioSource === "sarvam-bulbul"
+                  ? "Stop (Bulbul)"
+                  : "Stop audio"
+                : "Play aloud"}
+            </span>
           </button>
           <button
             type="button"

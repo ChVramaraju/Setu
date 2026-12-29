@@ -368,7 +368,8 @@ export type ConsentPurposeKey =
   | "family_info_sharing"
   | "notifications"
   | "whatsapp_notifications"
-  | "voice_calling";
+  | "voice_calling"
+  | "voice_cloning";
 
 export interface ConsentRecordContract {
   purpose: ConsentPurposeKey;
@@ -379,28 +380,32 @@ export interface ConsentRecordContract {
 }
 
 /**
- * Declarative registry of all 20 planned FastAPI contract boundaries.
- * Used for documentation, integration readiness verification, and UI status badges.
+ * Canonical FastAPI contract registry routed through the same-origin Next.js BFF proxy (`/api/v1/*`).
+ * Keeps Supabase JWTs strictly in HttpOnly cookies while aligning 1:1 with FastAPI `/api/v1`.
  */
 export const SETU_CONTRACT_REGISTRY: readonly ContractDescriptor[] = [
-  { domain: "User Profile", method: "PATCH", path: "/v1/me/profile", auth: "required", permission: "owner:private", status: "ready-for-backend" },
-  { domain: "Family", method: "POST", path: "/v1/families", auth: "required", permission: "auth:required", status: "ready-for-backend" },
-  { domain: "Family Members", method: "GET", path: "/v1/families/:id/members", auth: "required", permission: "family:read", status: "ready-for-backend" },
-  { domain: "Invitations", method: "POST", path: "/v1/families/:id/invitations", auth: "required", permission: "family:admin", status: "ready-for-backend" },
-  { domain: "Family Permissions", method: "PATCH", path: "/v1/families/:id/members/:memberId/permissions", auth: "required", permission: "family:admin", status: "ready-for-backend" },
-  { domain: "Commitments", method: "POST", path: "/v1/families/:id/commitments", auth: "required", permission: "family:member", status: "ready-for-backend" },
-  { domain: "Reminders", method: "GET", path: "/v1/families/:id/reminders", auth: "required", permission: "family:member", status: "ready-for-backend" },
-  { domain: "Events", method: "GET", path: "/v1/families/:id/events", auth: "required", permission: "family:read", status: "ready-for-backend" },
-  { domain: "Voice Sessions", method: "POST", path: "/v1/voice/sessions", auth: "required", permission: "auth:required", status: "server-proxy-ready" },
-  { domain: "Assistant Conversations", method: "POST", path: "/api/assistant/chat", auth: "required", permission: "family:read", status: "server-proxy-ready" },
-  { domain: "Transcriptions (Saaras)", method: "POST", path: "/api/assistant/stt", auth: "required", permission: "auth:required", status: "ready-for-backend" },
-  { domain: "Translations (Mayura)", method: "POST", path: "/api/assistant/translate", auth: "required", permission: "auth:required", status: "ready-for-backend" },
-  { domain: "Memories", method: "GET", path: "/v1/families/:id/memories", auth: "required", permission: "family:read", status: "ready-for-backend" },
-  { domain: "StoryWorld Processing", method: "GET", path: "/v1/stories/:id/jobs", auth: "required", permission: "family:read", status: "ready-for-backend" },
-  { domain: "Scam Analysis", method: "POST", path: "/v1/safety/analyze", auth: "required", permission: "auth:required", status: "ready-for-backend" },
-  { domain: "Document Uploads", method: "POST", path: "/v1/documents/uploads", auth: "required", permission: "owner:private", status: "ready-for-backend" },
-  { domain: "Document Extraction", method: "GET", path: "/v1/documents/:id/extraction", auth: "required", permission: "owner:private", status: "ready-for-backend" },
-  { domain: "Notifications", method: "GET", path: "/v1/notifications", auth: "required", permission: "owner:private", status: "ready-for-backend" },
-  { domain: "Privacy Preferences", method: "PATCH", path: "/v1/me/privacy", auth: "required", permission: "owner:private", status: "ready-for-backend" },
-  { domain: "Consent Records", method: "PATCH", path: "/v1/me/consents/:purpose", auth: "required", permission: "owner:private", status: "capability-locked" },
+  { domain: "User Profile", method: "PATCH", path: "/api/v1/me/profile", auth: "required", permission: "owner:private", status: "ready-for-backend" },
+  { domain: "Privacy Preferences", method: "GET", path: "/api/v1/me/privacy", auth: "required", permission: "owner:private", status: "ready-for-backend" },
+  { domain: "Family", method: "POST", path: "/api/v1/families", auth: "required", permission: "auth:required", status: "ready-for-backend" },
+  { domain: "Family Members", method: "GET", path: "/api/v1/families/:id/members", auth: "required", permission: "family:read", status: "ready-for-backend" },
+  { domain: "Invitations", method: "POST", path: "/api/v1/families/:id/invitations", auth: "required", permission: "family:admin", status: "ready-for-backend" },
+  { domain: "Invitation Accept", method: "POST", path: "/api/v1/invitations/accept", auth: "required", permission: "auth:required", status: "ready-for-backend" },
+  { domain: "Family Permissions", method: "PATCH", path: "/api/v1/families/:id/members/:memberId/permissions", auth: "required", permission: "family:admin", status: "ready-for-backend" },
+  { domain: "Family Messages", method: "POST", path: "/api/v1/families/:id/messages", auth: "required", permission: "family:member", status: "ready-for-backend" },
+  { domain: "Commitments", method: "POST", path: "/api/v1/families/:id/commitments", auth: "required", permission: "family:member", status: "ready-for-backend" },
+  { domain: "Reminders", method: "GET", path: "/api/v1/families/:id/reminders", auth: "required", permission: "family:member", status: "ready-for-backend" },
+  { domain: "Events", method: "GET", path: "/api/v1/families/:id/events", auth: "required", permission: "family:read", status: "ready-for-backend" },
+  { domain: "Voice Sessions", method: "POST", path: "/api/v1/voice/sessions", auth: "required", permission: "auth:required", status: "server-proxy-ready" },
+  { domain: "Assistant Conversations", method: "POST", path: "/api/v1/assistant/chat", auth: "required", permission: "family:read", status: "server-proxy-ready" },
+  { domain: "Assistant TTS (Bulbul)", method: "POST", path: "/api/v1/assistant/tts", auth: "required", permission: "auth:required", status: "server-proxy-ready" },
+  { domain: "Transcriptions (Saaras)", method: "POST", path: "/api/v1/assistant/stt", auth: "required", permission: "auth:required", status: "ready-for-backend" },
+  { domain: "Translations (Mayura)", method: "POST", path: "/api/v1/assistant/translate", auth: "required", permission: "auth:required", status: "ready-for-backend" },
+  { domain: "Memories", method: "GET", path: "/api/v1/families/:id/memories", auth: "required", permission: "family:read", status: "ready-for-backend" },
+  { domain: "StoryWorld Processing", method: "GET", path: "/api/v1/stories/:id/jobs", auth: "required", permission: "family:read", status: "ready-for-backend" },
+  { domain: "Scam Analysis", method: "POST", path: "/api/v1/safety/analyze", auth: "required", permission: "auth:required", status: "ready-for-backend" },
+  { domain: "Document Uploads", method: "POST", path: "/api/v1/documents/uploads", auth: "required", permission: "owner:private", status: "ready-for-backend" },
+  { domain: "Document Extraction", method: "GET", path: "/api/v1/documents/:id/extraction", auth: "required", permission: "owner:private", status: "ready-for-backend" },
+  { domain: "Notifications", method: "GET", path: "/api/v1/notifications", auth: "required", permission: "owner:private", status: "ready-for-backend" },
+  { domain: "Notifications Read All", method: "PATCH", path: "/api/v1/notifications/read-all", auth: "required", permission: "owner:private", status: "ready-for-backend" },
+  { domain: "Consent Records", method: "PATCH", path: "/api/v1/me/consents/:purpose", auth: "required", permission: "owner:private", status: "capability-locked" },
 ] as const;

@@ -30,6 +30,7 @@ export interface FamilySpace {
 export interface FamilyMember {
   id: string;
   familyId: string;
+  userId?: string;
   name: string;
   relationship: RelationshipType;
   customRelationship?: string;
@@ -57,6 +58,23 @@ export interface FamilyInvitation {
   relationship: RelationshipType;
   role: FamilyRole;
   status: "pending" | "accepted" | "rejected" | "cancelled" | "revoked" | "expired";
+  emailSent?: boolean;
+  emailDeliveryStatus?: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface ReceivedInvitation {
+  id: string;
+  familyId: string;
+  familyName: string;
+  familySymbol: FamilySpace["symbol"];
+  inviterName: string;
+  recipientName: string;
+  recipientEmail: string;
+  relationship: RelationshipType;
+  role: FamilyRole;
+  status: "pending";
   createdAt: string;
   expiresAt: string;
 }
@@ -114,6 +132,9 @@ export interface MemoryEntry {
   originalText: string;
   translatedText?: string;
   audioDataUrl?: string;
+  hasAudio?: boolean;
+  audioAssetId?: string;
+  audioMimeType?: string;
   imageUrl?: string;
   visibility: "family" | "private";
   favorite?: boolean;
@@ -126,6 +147,7 @@ export interface StoryScene {
   title: string;
   caption: string;
   imageUrl: string;
+  narrationAudioKey?: string;
   aiLabelled: boolean;
 }
 
@@ -140,6 +162,9 @@ export interface StoryProcessingStage {
     | "final_published";
   label: string;
   status: "pending" | "in_progress" | "completed" | "failed" | "awaiting_backend";
+  provider?: string;
+  errorCode?: string | null;
+  updatedAt?: string;
 }
 
 export interface StoryProject {
@@ -164,8 +189,11 @@ export interface ScamCheckRecord {
   id: string;
   submittedText: string;
   submittedUrl?: string;
+  sender?: string;
+  channel?: "sms" | "phone" | "email" | "web" | "unknown";
   imagePreviewName?: string;
   riskLevel: "low" | "caution" | "high" | "unknown";
+  confidence?: number;
   indicators: string[];
   explanation: string;
   safeNextSteps: string[];
@@ -185,11 +213,21 @@ export interface DocumentRecord {
   detectedAmounts: string[];
   importantClauses?: string[];
   summaryLanguage?: SupportedLocale;
-  pageReferences?: Array<{ page: number; excerpt: string }>;
+  pageReferences?: Array<{ page: number; chars?: number; method?: string; excerpt?: string }>;
   plainSummary: string;
   questionsForPro: string[];
   visibility: "private" | "family";
-  sourceLabel: "sarvam-105b" | "local-extraction";
+  storageUploaded?: boolean;
+  storageError?: string | null;
+  ocrJobId?: string | null;
+  sourceLabel:
+    | "sarvam-105b"
+    | "sarvam-vision"
+    | "sarvam-vision+sarvam-105b"
+    | "local-extraction"
+    | "local-pdf-text"
+    | "windows-local-ocr"
+    | "ocr-required";
   createdAt: string;
 }
 
@@ -241,6 +279,7 @@ export interface ConsentPreferences {
   notifications: boolean;
   whatsapp_notifications: false; // Capability-locked until provider backend active
   voice_calling: false; // Capability-locked until provider backend active
+  voice_cloning?: false; // Capability-locked off by default
 }
 
 export interface PortalUserSettings {
@@ -266,6 +305,7 @@ export interface PortalSnapshot {
   family: FamilySpace | null;
   members: FamilyMember[];
   invitations: FamilyInvitation[];
+  receivedInvitations?: ReceivedInvitation[];
   messages: FamilyMessage[];
   commitments: CommitmentItem[];
   events: FamilyEvent[];
@@ -281,7 +321,7 @@ export interface PortalSnapshot {
 
 export interface BriefingItem {
   id: string;
-  kind: "commitment" | "voice" | "event" | "memory" | "starter";
+  kind: "commitment" | "voice" | "event" | "memory" | "story" | "starter";
   title: string;
   detail: string;
   source: string;

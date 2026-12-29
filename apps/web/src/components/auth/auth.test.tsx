@@ -105,4 +105,13 @@ describe("Setu authentication UI flows", () => {
     fireEvent.click(screen.getByRole("button", { name: /Send recovery link/i }));
     expect(screen.getByText(/Enter your email address\./i)).toBeTruthy();
   });
+
+  it("maps expired recovery and verification callback codes to clear messages", () => {
+    render(<LoginForm authConfigured nextPath="/app" initialErrorCode="recovery_expired" />);
+    expect(screen.getByText(/password recovery link has expired/i)).toBeTruthy();
+    cleanup();
+
+    render(<LoginForm authConfigured nextPath="/app" initialErrorCode="verification_failed" />);
+    expect(screen.getByText(/email verification link has expired/i)).toBeTruthy();
+  });
 });

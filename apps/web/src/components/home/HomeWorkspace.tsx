@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -23,6 +23,10 @@ import {
 import { SetuAvatar } from "@/components/assistant/SetuAvatar";
 import { VoiceWaveform } from "@/components/assistant/VoiceWaveform";
 import { usePortalContext } from "@/components/portal/PortalContext";
+import {
+  playSetuBriefingAudio,
+  type BriefingAudioHandle,
+} from "@/lib/assistant/briefing-audio";
 import { buildPreCallBriefing } from "@/lib/portal/heuristics";
 import { getTimeGreeting } from "@/lib/portal/languages";
 import { usePortalStore } from "@/stores/portal-store";
@@ -90,6 +94,7 @@ const COMPANION_PROMPTS = [
 export function HomeWorkspace() {
   const { auth, demoMode, basePath, openAssistant, assistantState, assistantLevel } = usePortalContext();
   const hydrated = usePortalStore((s) => s.hydrated);
+  const remoteSyncActive = usePortalStore((s) => s.remoteSyncActive);
   const family = usePortalStore((s) => s.family);
   const members = usePortalStore((s) => s.members);
   const invitations = usePortalStore((s) => s.invitations);
@@ -108,6 +113,9 @@ export function HomeWorkspace() {
 
   const [isSpeakingBriefing, setIsSpeakingBriefing] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const briefingAudioRef = useRef<BriefingAudioHandle | null>(null);
+
+  useEffect(() => () => briefingAudioRef.current?.stop(), []);
 
   const snapshot = useMemo(
     () => ({
@@ -172,9 +180,9 @@ export function HomeWorkspace() {
   const featuredStory = stories[0] ?? null;
 
   const handlePlayBriefingAloud = () => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     if (isSpeakingBriefing) {
-      window.speechSynthesis.cancel();
+      briefingAudioRef.current?.stop();
+      briefingAudioRef.current = null;
       setIsSpeakingBriefing(false);
       return;
     }
@@ -185,14 +193,15 @@ export function HomeWorkspace() {
             .map((b) => b.title)
             .join(". ")}.`
         : "Your Pre-Call Briefing is currently empty. Add a family reminder or voice note anytime.";
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = settings.preferredLanguage;
-    utterance.rate = 0.96;
-    utterance.onend = () => setIsSpeakingBriefing(false);
-    utterance.onerror = () => setIsSpeakingBriefing(false);
     setIsSpeakingBriefing(true);
-    window.speechSynthesis.speak(utterance);
+    briefingAudioRef.current = playSetuBriefingAudio(text, {
+      locale: settings.preferredLanguage,
+      useServerTts: !demoMode && remoteSyncActive,
+      onDone: () => {
+        briefingAudioRef.current = null;
+        setIsSpeakingBriefing(false);
+      },
+    });
   };
 
   return (

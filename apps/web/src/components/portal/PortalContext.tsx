@@ -4,10 +4,15 @@ import { createContext, useContext } from "react";
 import type { ServerSessionState } from "@/lib/auth/session";
 import type { AssistantVisualState } from "@/lib/assistant/voice-session";
 
+export type BackendSyncState = "idle" | "loading" | "synced" | "error";
+
 export interface PortalContextValue {
   auth: ServerSessionState;
   demoMode: boolean;
   basePath: "/app" | "/demo";
+  backendSyncState: BackendSyncState;
+  backendSyncError: string | null;
+  refreshBackend: () => Promise<void>;
   assistantOpen: boolean;
   assistantState: AssistantVisualState;
   assistantLevel: number;

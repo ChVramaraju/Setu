@@ -1,12 +1,17 @@
 import { NextResponse } from "next/server";
 import {
+  AUTH_COOKIES,
   AUTH_NOT_CONFIGURED_MESSAGE,
   AUTH_ROUTES,
   getRequestOrigin,
   getSupabaseAuthConfig,
 } from "@/lib/auth/config";
 import { firstZodFieldErrors, forgotPasswordSchema } from "@/lib/auth/schemas";
-import { authHeaders, extractSupabaseErrorMessage } from "@/lib/auth/supabase-rest";
+import {
+  authHeaders,
+  createPkcePair,
+  extractSupabaseErrorMessage,
+} from "@/lib/auth/supabase-rest";
 
 export async function POST(request: Request) {
   let body: unknown;
@@ -43,14 +48,20 @@ export async function POST(request: Request) {
 
   const origin = getRequestOrigin(request);
   const redirectTo = `${origin}${AUTH_ROUTES.callback}?next=${encodeURIComponent(AUTH_ROUTES.resetPassword)}`;
+  const { verifier, challenge } = createPkcePair();
+
+  // GoTrue REST API reads `redirect_to` from the query string.
+  const recoverUrl = new URL(`${cfg.url}/auth/v1/recover`);
+  recoverUrl.searchParams.set("redirect_to", redirectTo);
 
   try {
-    const upstream = await fetch(`${cfg.url}/auth/v1/recover`, {
+    const upstream = await fetch(recoverUrl.toString(), {
       method: "POST",
       headers: authHeaders(cfg),
       body: JSON.stringify({
         email: parsed.data.email,
-        redirect_to: redirectTo,
+        code_challenge: challenge,
+        code_challenge_method: "s256",
       }),
       cache: "no-store",
     });
@@ -67,11 +78,26 @@ export async function POST(request: Request) {
       );
     }
 
-    return NextResponse.json({
+    const res = NextResponse.json({
       sent: true,
       message:
         "If an account matches that email address, your authentication provider has accepted the recovery request.",
     });
+    res.cookies.set(AUTH_COOKIES.pkceVerifier, verifier, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 60 * 60,
+    });
+    res.cookies.set(AUTH_COOKIES.postAuthNext, AUTH_ROUTES.resetPassword, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 60 * 60,
+    });
+    return res;
   } catch {
     return NextResponse.json(
       { error: { code: "AUTH_UNAVAILABLE", message: "Authentication service could not be reached right now." } },

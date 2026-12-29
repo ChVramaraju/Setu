@@ -20,6 +20,7 @@ function isRouteActive(pathname: string, href: string, basePath: string): boolea
 export function PortalNavigation() {
   const pathname = usePathname();
   const family = usePortalStore((s) => s.family);
+  const receivedInvitesCount = usePortalStore((s) => (s.receivedInvitations ?? []).length);
   const { openAssistant, assistantState, demoMode, basePath } = usePortalContext();
 
   const primaryNav = [
@@ -71,6 +72,14 @@ export function PortalNavigation() {
                     aria-hidden="true"
                   />
                   <span>{item.label}</span>
+                  {item.label === "Family" && receivedInvitesCount > 0 && (
+                    <span
+                      aria-label={`${receivedInvitesCount} pending family invitation${receivedInvitesCount === 1 ? "" : "s"}`}
+                      className="ml-auto inline-flex min-w-5 items-center justify-center rounded-full bg-[#F4D69A] px-1.5 py-0.5 text-[0.65rem] font-semibold text-[#081522]"
+                    >
+                      {receivedInvitesCount}
+                    </span>
+                  )}
                 </Link>
               );
             })}
@@ -119,12 +128,18 @@ export function PortalNavigation() {
               key={item.href}
               href={item.href}
               aria-current={active ? "page" : undefined}
-              className={`flex min-h-12 min-w-[60px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 text-[0.68rem] font-medium transition ${
+              className={`relative flex min-h-12 min-w-[60px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 text-[0.68rem] font-medium transition ${
                 active ? "text-[#F4D69A]" : "text-[#F3E7D4]/68"
               }`}
             >
               <Icon className="h-5 w-5" aria-hidden="true" />
               <span>{item.label}</span>
+              {item.label === "Family" && receivedInvitesCount > 0 && (
+                <span
+                  aria-label={`${receivedInvitesCount} pending invitation${receivedInvitesCount === 1 ? "" : "s"}`}
+                  className="absolute top-1 right-2 h-2 w-2 rounded-full bg-[#F4D69A]"
+                />
+              )}
               {active && <span className="h-0.5 w-4 rounded-full bg-[#F4D69A]" aria-hidden="true" />}
             </Link>
           );
@@ -147,12 +162,18 @@ export function PortalNavigation() {
               key={item.href}
               href={item.href}
               aria-current={active ? "page" : undefined}
-              className={`flex min-h-12 min-w-[60px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 text-[0.68rem] font-medium transition ${
+              className={`relative flex min-h-12 min-w-[60px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 text-[0.68rem] font-medium transition ${
                 active ? "text-[#F4D69A]" : "text-[#F3E7D4]/68"
               }`}
             >
               <Icon className="h-5 w-5" aria-hidden="true" />
               <span>{item.label}</span>
+              {item.label === "Family" && receivedInvitesCount > 0 && (
+                <span
+                  aria-label={`${receivedInvitesCount} pending invitation${receivedInvitesCount === 1 ? "" : "s"}`}
+                  className="absolute top-1 right-2 h-2 w-2 rounded-full bg-[#F4D69A]"
+                />
+              )}
               {active && <span className="h-0.5 w-4 rounded-full bg-[#F4D69A]" aria-hidden="true" />}
             </Link>
           );

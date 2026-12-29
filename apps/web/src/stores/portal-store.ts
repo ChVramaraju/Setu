@@ -7,6 +7,39 @@ import {
   extractDocumentInsights,
 } from "@/lib/portal/heuristics";
 import { createRajuDemoSnapshot } from "@/lib/portal/demo-data";
+import {
+  mapStory,
+  remoteAcceptMyInvitation,
+  remoteAnalyzeSafety,
+  remoteApproveStoryboard,
+  remoteCreateCommitment,
+  remoteCreateEvent,
+  remoteCreateFamily,
+  remoteCreateInvitation,
+  remoteCreateMemory,
+  remoteCreateMessage,
+  remoteCreateStory,
+  remoteCreateTrustedContact,
+  remoteDeclineMyInvitation,
+  remoteDeleteCommitment,
+  remoteDeleteDocument,
+  remoteDeleteEvent,
+  remoteDeleteMemory,
+  remoteDeleteSafety,
+  remoteDeleteStory,
+  remoteDeleteTrustedContact,
+  remoteMarkAllNotificationsRead,
+  remoteMarkNotificationRead,
+  remoteResendInvitation,
+  remoteRevokeInvitation,
+  remoteToggleMemoryFavorite,
+  remoteUpdateCommitment,
+  remoteUpdateCommitmentStatus,
+  remoteUpdateMemory,
+  remoteUpdateProfile,
+  remoteUploadMemoryAudio,
+  STORY_STEP_LABELS,
+} from "@/services/portal-sync";
 import type {
   CareNoteEntry,
   CommitmentItem,
@@ -78,6 +111,7 @@ export function createEmptySnapshot(): PortalSnapshot {
     family: null,
     members: [],
     invitations: [],
+    receivedInvitations: [],
     messages: [],
     commitments: [],
     events: [],
@@ -419,7 +453,10 @@ function persistSnapshot(snapshot: PortalSnapshot, mode: PortalStorageMode): voi
 export interface PortalStoreState extends PortalSnapshot {
   hydrated: boolean;
   mode: PortalStorageMode;
-  hydrate: (initialDisplayName?: string, mode?: PortalStorageMode) => void;
+  remoteSyncActive: boolean;
+  remoteSyncError: string | null;
+  hydrate: (initialDisplayName?: string, mode?: PortalStorageMode, authenticated?: boolean) => void;
+  setRemoteSyncStatus: (active: boolean, error?: string | null) => void;
   loadSampleFamilyPreview: () => void;
   restoreDemoData: () => void;
   resetWorkspace: () => void;
@@ -448,8 +485,20 @@ export interface PortalStoreState extends PortalSnapshot {
     role: FamilyRole;
     expiresInDays?: number;
   }) => FamilyInvitation;
+  createInvitationRemote: (input: {
+    recipientName: string;
+    recipientEmail: string;
+    relationship: RelationshipType;
+    role: FamilyRole;
+    expiresInDays?: number;
+  }) => Promise<{ ok: boolean; invitation?: FamilyInvitation; error?: string; code?: string }>;
   revokeInvitation: (invitationId: string) => void;
   resendInvitation: (invitationId: string) => void;
+  resendInvitationRemote: (
+    invitationId: string,
+  ) => Promise<{ ok: boolean; invitation?: FamilyInvitation; error?: string }>;
+  acceptReceivedInvitation: (invitationId: string) => Promise<{ ok: boolean; error?: string }>;
+  declineReceivedInvitation: (invitationId: string) => Promise<{ ok: boolean; error?: string }>;
   respondToInvitation: (invitationId: string, status: "accepted" | "rejected" | "cancelled") => void;
   acceptInvitationByToken: (token: string, accepterName: string) => { ok: boolean; reason?: string };
 
@@ -503,10 +552,15 @@ export interface PortalStoreState extends PortalSnapshot {
     originalText: string;
     translatedText?: string;
     audioDataUrl?: string;
+    audioBlob?: Blob;
     imageUrl?: string;
     visibility: "family" | "private";
     tags: string[];
   }) => void;
+  updateMemory: (
+    memoryId: string,
+    patch: Partial<Pick<MemoryEntry, "title" | "translatedText" | "visibility" | "tags">>,
+  ) => void;
   toggleMemoryFavorite: (memoryId: string) => void;
   deleteMemory: (memoryId: string) => void;
 
@@ -520,11 +574,31 @@ export interface PortalStoreState extends PortalSnapshot {
     consentRecorded: boolean;
     visibility: "family" | "private";
   }) => StoryProject;
+  createStoryProjectRemote: (input: {
+    title: string;
+    narratorName: string;
+    originalLanguage: SupportedLocale;
+    originalAudioUrl?: string;
+    originalTranscript: string;
+    englishTranslation: string;
+    consentRecorded: boolean;
+    visibility: "family" | "private";
+  }) => Promise<{ ok: boolean; story?: StoryProject; error?: string }>;
+  reconcileStory: (storyId: string, patch: Partial<StoryProject>) => void;
+  updateStoryProcessingStep: (
+    storyId: string,
+    step: NonNullable<StoryProject["processingStages"]>[number],
+  ) => void;
   approveStoryboard: (storyId: string) => void;
   deleteStoryProject: (storyId: string) => void;
 
   // Safety (Scam Shield)
-  runScamCheck: (submittedText: string, imagePreviewName?: string, submittedUrl?: string) => ScamCheckRecord;
+  runScamCheck: (
+    submittedText: string,
+    imagePreviewName?: string,
+    submittedUrl?: string,
+    meta?: { sender?: string; channel?: "sms" | "phone" | "email" | "web" | "unknown" },
+  ) => ScamCheckRecord;
   shareScamCheck: (checkId: string, memberName: string) => void;
   deleteScamCheck: (checkId: string) => void;
 
@@ -556,6 +630,7 @@ function extractSnapshot(s: PortalStoreState): PortalSnapshot {
     family: s.family,
     members: s.members,
     invitations: s.invitations,
+    receivedInvitations: s.receivedInvitations ?? [],
     messages: s.messages,
     commitments: s.commitments,
     events: s.events,
@@ -575,23 +650,46 @@ function commit<K extends keyof PortalSnapshot>(
   get: () => PortalStoreState,
   patch: Pick<PortalSnapshot, K> | Partial<PortalSnapshot>,
 ): void {
-  const mode = get().mode;
+  const state = get();
+  const mode = state.mode;
   const next: PortalSnapshot = {
-    ...extractSnapshot(get()),
+    ...extractSnapshot(state),
     ...patch,
   };
-  persistSnapshot(next, mode);
+  // Never mirror authenticated production customer records into browser localStorage.
+  if (!state.remoteSyncActive || mode === "demo") {
+    persistSnapshot(next, mode);
+  }
   set(patch as Partial<PortalStoreState>);
+}
+
+function handleRemoteResult(
+  set: (partial: Partial<PortalStoreState>) => void,
+  res: { ok: boolean; error: { message: string } | null },
+  onOk?: () => void,
+): void {
+  if (!res.ok) {
+    set({ remoteSyncError: res.error?.message || "Failed to save change to backend API." });
+    return;
+  }
+  set({ remoteSyncError: null });
+  onOk?.();
 }
 
 export const usePortalStore = create<PortalStoreState>((set, get) => ({
   ...createEmptySnapshot(),
   hydrated: false,
   mode: "production",
+  remoteSyncActive: false,
+  remoteSyncError: null,
 
-  hydrate: (initialDisplayName, requestedMode = "production") => {
+  setRemoteSyncStatus: (active, error = null) => set({ remoteSyncActive: active, remoteSyncError: error }),
+
+  hydrate: (initialDisplayName, requestedMode = "production", authenticated = false) => {
     if (get().hydrated && get().mode === requestedMode) return;
-    const saved = readPersistedSnapshot(requestedMode);
+    // Never load stale localStorage preview data for an authenticated production session.
+    const skipLocal = requestedMode === "production" && authenticated;
+    const saved = skipLocal ? null : readPersistedSnapshot(requestedMode);
     const base =
       saved ??
       (requestedMode === "demo" ? createRajuDemoSnapshot() : createEmptySnapshot());
@@ -671,6 +769,22 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         ...get().notifications,
       ],
     });
+    if (get().remoteSyncActive) {
+      void remoteCreateFamily({
+        name: cleanName,
+        symbol,
+        defaultLanguage: get().settings.preferredLanguage,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            family: get().family ? { ...get().family!, id: serverId } : null,
+            members: get().members.map((m) => ({ ...m, familyId: serverId })),
+          });
+        });
+      });
+    }
   },
 
   updateFamily: (patch) => {
@@ -734,10 +848,12 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       familyId,
       token: uid("tok") + Math.random().toString(36).slice(2, 10),
       recipientName: recipientName.trim(),
-      recipientEmail: recipientEmail.trim(),
+      recipientEmail: recipientEmail.trim().toLowerCase(),
       relationship,
       role,
       status: "pending",
+      emailSent: false,
+      emailDeliveryStatus: "email_provider_not_configured",
       createdAt,
       expiresAt: new Date(Date.now() + expiresInDays * 86_400_000).toISOString(),
     };
@@ -753,24 +869,243 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       family: nextFamily,
       invitations: [inv, ...get().invitations],
     });
+    if (get().remoteSyncActive && fam) {
+      void remoteCreateInvitation(fam.id, {
+        recipientName: inv.recipientName,
+        recipientEmail: inv.recipientEmail,
+        relationship: inv.relationship,
+        role: inv.role,
+        expiresInDays,
+      }).then((res) => {
+        if (!res.ok) {
+          set({
+            invitations: get().invitations.filter((item) => item.id !== inv.id),
+            remoteSyncError: res.error?.message || "Could not create invitation.",
+          });
+          return;
+        }
+        set({ remoteSyncError: null });
+        const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+        const serverToken =
+          typeof res.data?.inviteToken === "string" ? res.data.inviteToken : null;
+        const serverExp =
+          typeof res.data?.expires_at === "string" ? res.data.expires_at : inv.expiresAt;
+        const emailSent =
+          typeof res.data?.emailSent === "boolean" ? res.data.emailSent : false;
+        const emailDeliveryStatus =
+          typeof res.data?.emailDeliveryStatus === "string"
+            ? res.data.emailDeliveryStatus
+            : "email_provider_not_configured";
+        if (!serverId) return;
+        set({
+          invitations: get().invitations.map((item) =>
+            item.id === inv.id
+              ? {
+                  ...item,
+                  id: serverId,
+                  token: serverToken ?? item.token,
+                  expiresAt: serverExp,
+                  emailSent,
+                  emailDeliveryStatus,
+                }
+              : item,
+          ),
+        });
+      });
+    }
     return inv;
   },
 
+  createInvitationRemote: async ({
+    recipientName,
+    recipientEmail,
+    relationship,
+    role,
+    expiresInDays = 7,
+  }) => {
+    const state = get();
+    const fam = state.family;
+    if (!state.remoteSyncActive || state.mode === "demo" || !fam) {
+      const localInv = state.createInvitation({
+        recipientName,
+        recipientEmail,
+        relationship,
+        role,
+        expiresInDays,
+      });
+      return { ok: true, invitation: localInv };
+    }
+    const cleanEmail = recipientEmail.trim().toLowerCase();
+    const res = await remoteCreateInvitation(fam.id, {
+      recipientName: recipientName.trim(),
+      recipientEmail: cleanEmail,
+      relationship,
+      role,
+      expiresInDays,
+    });
+    if (!res.ok || !res.data) {
+      const msg = res.error?.message || "Could not create invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg, code: res.error?.code };
+    }
+    const created: FamilyInvitation = {
+      id: typeof res.data.id === "string" ? res.data.id : uid("inv"),
+      familyId: fam.id,
+      token:
+        typeof res.data.inviteToken === "string" ? res.data.inviteToken : String(res.data.id ?? ""),
+      recipientName:
+        typeof res.data.recipient_name === "string"
+          ? res.data.recipient_name
+          : recipientName.trim(),
+      recipientEmail:
+        typeof res.data.recipient_email === "string" ? res.data.recipient_email : cleanEmail,
+      relationship,
+      role,
+      status: "pending",
+      emailSent: typeof res.data.emailSent === "boolean" ? res.data.emailSent : false,
+      emailDeliveryStatus:
+        typeof res.data.emailDeliveryStatus === "string"
+          ? res.data.emailDeliveryStatus
+          : "email_provider_not_configured",
+      createdAt:
+        typeof res.data.created_at === "string" ? res.data.created_at : nowIso(),
+      expiresAt:
+        typeof res.data.expires_at === "string"
+          ? res.data.expires_at
+          : new Date(Date.now() + expiresInDays * 86_400_000).toISOString(),
+    };
+    set({
+      remoteSyncError: null,
+      invitations: [created, ...get().invitations.filter((i) => i.id !== created.id)],
+    });
+    return { ok: true, invitation: created };
+  },
+
   revokeInvitation: (invitationId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       invitations: get().invitations.map((inv) =>
         inv.id === invitationId ? { ...inv, status: "revoked" as const } : inv,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteRevokeInvitation(famId, invitationId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   resendInvitation: (invitationId) => {
+    const famId = get().family?.id;
     const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
     commit(set, get, {
       invitations: get().invitations.map((inv) =>
-        inv.id === invitationId ? { ...inv, status: "pending" as const, expiresAt } : inv,
+        inv.id === invitationId
+          ? {
+              ...inv,
+              status: "pending" as const,
+              expiresAt,
+              emailSent: false,
+              emailDeliveryStatus: "email_provider_not_configured",
+            }
+          : inv,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteResendInvitation(famId, invitationId).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const newToken =
+            typeof res.data?.inviteToken === "string" ? res.data.inviteToken : undefined;
+          const newExp =
+            typeof res.data?.expires_at === "string" ? res.data.expires_at : expiresAt;
+          set({
+            invitations: get().invitations.map((inv) =>
+              inv.id === invitationId
+                ? {
+                    ...inv,
+                    status: "pending" as const,
+                    expiresAt: newExp,
+                    token: newToken ?? inv.token,
+                    emailSent:
+                      typeof res.data?.emailSent === "boolean" ? res.data.emailSent : false,
+                    emailDeliveryStatus:
+                      typeof res.data?.emailDeliveryStatus === "string"
+                        ? res.data.emailDeliveryStatus
+                        : "email_provider_not_configured",
+                  }
+                : inv,
+            ),
+          });
+        });
+      });
+    }
+  },
+
+  resendInvitationRemote: async (invitationId) => {
+    const state = get();
+    const famId = state.family?.id;
+    if (!state.remoteSyncActive || state.mode === "demo" || !famId) {
+      state.resendInvitation(invitationId);
+      const inv = get().invitations.find((i) => i.id === invitationId);
+      return { ok: true, invitation: inv };
+    }
+    const res = await remoteResendInvitation(famId, invitationId);
+    if (!res.ok || !res.data) {
+      const msg = res.error?.message || "Could not refresh invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    let updatedInv: FamilyInvitation | undefined;
+    set({
+      remoteSyncError: null,
+      invitations: get().invitations.map((inv) => {
+        if (inv.id !== invitationId) return inv;
+        updatedInv = {
+          ...inv,
+          status: "pending",
+          expiresAt:
+            typeof res.data?.expires_at === "string" ? res.data.expires_at : inv.expiresAt,
+          token: typeof res.data?.inviteToken === "string" ? res.data.inviteToken : inv.token,
+          emailSent: typeof res.data?.emailSent === "boolean" ? res.data.emailSent : false,
+          emailDeliveryStatus:
+            typeof res.data?.emailDeliveryStatus === "string"
+              ? res.data.emailDeliveryStatus
+              : "email_provider_not_configured",
+        };
+        return updatedInv;
+      }),
+    });
+    return { ok: true, invitation: updatedInv };
+  },
+
+  acceptReceivedInvitation: async (invitationId) => {
+    const res = await remoteAcceptMyInvitation(invitationId);
+    if (!res.ok) {
+      const msg = res.error?.message || "Could not accept this invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    set({
+      remoteSyncError: null,
+      receivedInvitations: (get().receivedInvitations ?? []).filter(
+        (inv) => inv.id !== invitationId,
+      ),
+    });
+    return { ok: true };
+  },
+
+  declineReceivedInvitation: async (invitationId) => {
+    const res = await remoteDeclineMyInvitation(invitationId);
+    if (!res.ok) {
+      const msg = res.error?.message || "Could not decline this invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    set({
+      remoteSyncError: null,
+      receivedInvitations: (get().receivedInvitations ?? []).filter(
+        (inv) => inv.id !== invitationId,
+      ),
+    });
+    return { ok: true };
   },
 
   respondToInvitation: (invitationId, status) => {
@@ -833,6 +1168,14 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { messages: [msg, ...get().messages] });
+    if (get().remoteSyncActive && fam) {
+      void remoteCreateMessage(fam.id, {
+        kind: msg.kind,
+        originalLanguage: msg.originalLanguage,
+        originalContent: msg.content,
+        translatedContent: msg.translatedContent,
+      }).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   markMessageHeard: (messageId) => {
@@ -856,25 +1199,74 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { commitments: [item, ...get().commitments] });
+    const famId = get().family?.id;
+    if (get().remoteSyncActive && famId) {
+      void remoteCreateCommitment(famId, {
+        title: item.title,
+        requestedBy: item.requestedBy,
+        dueLabel: item.dueLabel,
+        category: item.category,
+        visibility: item.visibility,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            commitments: get().commitments.map((c) => (c.id === item.id ? { ...c, id: serverId } : c)),
+          });
+        });
+      });
+    }
   },
 
   updateCommitment: (commitmentId, patch) => {
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.map((c) =>
         c.id === commitmentId ? { ...c, ...patch } : c,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      const fields: {
+        title?: string;
+        requestedBy?: string;
+        dueLabel?: string;
+        category?: CommitmentItem["category"];
+      } = {};
+      if (patch.title !== undefined) fields.title = patch.title;
+      if (patch.dueLabel !== undefined) fields.dueLabel = patch.dueLabel;
+      if (patch.category !== undefined) fields.category = patch.category;
+      if (Object.keys(fields).length > 0) {
+        void remoteUpdateCommitment(famId, commitmentId, fields).then((res) =>
+          handleRemoteResult(set, res),
+        );
+      }
+      if (patch.status !== undefined) {
+        void remoteUpdateCommitmentStatus(famId, commitmentId, patch.status).then((res) =>
+          handleRemoteResult(set, res),
+        );
+      }
+    }
   },
 
   cancelCommitment: (commitmentId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.map((c) =>
         c.id === commitmentId ? { ...c, status: "cancelled" as const } : c,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteUpdateCommitmentStatus(famId, commitmentId, "cancelled").then((res) =>
+        handleRemoteResult(set, res),
+      );
+    }
   },
 
   toggleCommitmentStatus: (commitmentId) => {
+    const target = get().commitments.find((c) => c.id === commitmentId);
+    const nextStatus: CommitmentItem["status"] = target?.status !== "completed" ? "completed" : "pending";
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.map((c) => {
         if (c.id !== commitmentId) return c;
@@ -886,6 +1278,11 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         };
       }),
     });
+    if (get().remoteSyncActive && famId && target) {
+      void remoteUpdateCommitmentStatus(famId, commitmentId, nextStatus).then((res) =>
+        handleRemoteResult(set, res),
+      );
+    }
   },
 
   addCareNote: (author, text) => {
@@ -914,6 +1311,27 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         voiceCloningEnabled: false,
       },
     });
+    if (get().remoteSyncActive) {
+      void remoteCreateTrustedContact({
+        contactName: contact.name,
+        relationLabel: contact.relation,
+        phoneNumber: contact.phone,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            settings: {
+              ...get().settings,
+              emergencyContacts: (get().settings.emergencyContacts ?? []).map((c) =>
+                c.id === next.id ? { ...c, id: serverId } : c,
+              ),
+              voiceCloningEnabled: false,
+            },
+          });
+        });
+      });
+    }
   },
 
   removeEmergencyContact: (contactId) => {
@@ -925,18 +1343,26 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         voiceCloningEnabled: false,
       },
     });
+    if (get().remoteSyncActive) {
+      void remoteDeleteTrustedContact(contactId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   deleteCommitment: (commitmentId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.filter((c) => c.id !== commitmentId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteCommitment(famId, commitmentId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addEvent: (input) => {
+    const famId = get().family?.id;
     const ev: FamilyEvent = {
       id: uid("evt"),
-      familyId: get().family?.id ?? "local",
+      familyId: famId ?? "local",
       title: input.title.trim(),
       dateLabel: input.dateLabel.trim(),
       isoDate: input.isoDate,
@@ -946,18 +1372,41 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { events: [ev, ...get().events] });
+    if (get().remoteSyncActive && famId) {
+      void remoteCreateEvent(famId, {
+        title: ev.title,
+        eventDate: ev.isoDate,
+        dateLabel: ev.dateLabel,
+        category: ev.category,
+        visibility: ev.visibility,
+        notes: ev.notes,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            events: get().events.map((item) => (item.id === ev.id ? { ...item, id: serverId } : item)),
+          });
+        });
+      });
+    }
   },
 
   deleteEvent: (eventId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       events: get().events.filter((e) => e.id !== eventId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteEvent(famId, eventId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addMemory: (input) => {
+    const famId = get().family?.id;
     const mem: MemoryEntry = {
       id: uid("mry"),
-      familyId: get().family?.id ?? "local",
+      familyId: famId ?? "local",
       title: input.title.trim(),
       category: input.category,
       creatorName: input.creatorName.trim() || get().settings.displayName || "You",
@@ -971,98 +1420,355 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       createdAt: nowIso(),
     };
     commit(set, get, { memories: [mem, ...get().memories] });
+    if (get().remoteSyncActive && famId) {
+      void remoteCreateMemory(famId, {
+        title: mem.title,
+        category: mem.category,
+        creatorName: mem.creatorName,
+        originalLanguage: mem.originalLanguage,
+        originalText: mem.originalText,
+        translatedText: mem.translatedText,
+        visibility: mem.visibility,
+        tags: mem.tags,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          if (!serverId) return;
+          set({
+            memories: get().memories.map((item) => (item.id === mem.id ? { ...item, id: serverId } : item)),
+          });
+          if (input.audioBlob) {
+            void remoteUploadMemoryAudio(famId, serverId, input.audioBlob).then((up) => {
+              if (!up.ok) {
+                set({
+                  remoteSyncError:
+                    up.error?.message || "Memory text saved, but audio upload failed.",
+                });
+                return;
+              }
+              const signedUrl =
+                typeof up.data?.signedUrl === "string" ? up.data.signedUrl : undefined;
+              const assetObj =
+                up.data && typeof up.data.asset === "object" && up.data.asset !== null
+                  ? (up.data.asset as Record<string, unknown>)
+                  : null;
+              set({
+                remoteSyncError: null,
+                memories: get().memories.map((item) =>
+                  item.id === serverId
+                    ? {
+                        ...item,
+                        hasAudio: true,
+                        audioAssetId:
+                          assetObj && typeof assetObj.id === "string"
+                            ? assetObj.id
+                            : item.audioAssetId,
+                        audioDataUrl: signedUrl ?? item.audioDataUrl,
+                      }
+                    : item,
+                ),
+              });
+            });
+          }
+        });
+      });
+    }
+  },
+
+  updateMemory: (memoryId, patch) => {
+    const famId = get().family?.id;
+    commit(set, get, {
+      memories: get().memories.map((m) => (m.id === memoryId ? { ...m, ...patch } : m)),
+    });
+    if (get().remoteSyncActive && famId) {
+      void remoteUpdateMemory(famId, memoryId, patch).then((res) =>
+        handleRemoteResult(set, res),
+      );
+    }
   },
 
   toggleMemoryFavorite: (memoryId) => {
+    const target = get().memories.find((m) => m.id === memoryId);
+    const nextFav = !target?.favorite;
+    const famId = get().family?.id;
     commit(set, get, {
       memories: get().memories.map((m) =>
         m.id === memoryId ? { ...m, favorite: !m.favorite } : m,
       ),
     });
+    if (get().remoteSyncActive && famId && target) {
+      void remoteToggleMemoryFavorite(famId, memoryId, nextFav).then((res) =>
+        handleRemoteResult(set, res),
+      );
+    }
   },
 
   deleteMemory: (memoryId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       memories: get().memories.filter((m) => m.id !== memoryId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteMemory(famId, memoryId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addStoryProject: (input) => {
     const createdAt = nowIso();
+    const state = get();
+    const useRemoteDraft = state.remoteSyncActive && state.mode !== "demo";
+    const cleanTranscript = input.originalTranscript.trim();
+    const cleanTranslation = input.englishTranslation.trim();
     const project: StoryProject = {
       id: uid("sty"),
-      familyId: get().family?.id ?? "local",
+      familyId: state.family?.id ?? "local",
       title: input.title.trim(),
       narratorName: input.narratorName.trim() || "Family Elder",
       originalLanguage: input.originalLanguage,
       originalAudioUrl: input.originalAudioUrl,
-      originalTranscript: input.originalTranscript.trim(),
-      englishTranslation: input.englishTranslation.trim(),
-      summary: input.englishTranslation.trim().slice(0, 140) || input.originalTranscript.trim().slice(0, 140),
-      scenes: [
-        {
-          id: uid("sc"),
-          title: "Opening Moment",
-          caption: input.originalTranscript.trim().slice(0, 160) || "Original voice moment preserved intact.",
-          imageUrl: "/images/landing/storyworld-grandmother.jpg",
-          aiLabelled: true,
-        },
-        {
-          id: uid("sc"),
-          title: "The Heart of the Memory",
-          caption:
-            input.englishTranslation.trim().slice(0, 160) ||
-            "Draft illustration placeholder — awaits live image generation pipeline.",
-          imageUrl: "/images/landing/storyworld-frames.jpg",
-          aiLabelled: true,
-        },
-      ],
+      originalTranscript: cleanTranscript,
+      englishTranslation: cleanTranslation,
+      summary: cleanTranslation.slice(0, 140) || cleanTranscript.slice(0, 140),
+      // Never inject fake placeholder scenes in authenticated production mode — otherwise
+      // they hide the real "Generate storyboard" button until reload.
+      scenes: useRemoteDraft
+        ? []
+        : [
+            {
+              id: uid("sc"),
+              title: "Opening Moment",
+              caption: cleanTranscript.slice(0, 160) || "Original voice moment preserved intact.",
+              imageUrl: "/images/landing/storyworld-grandmother.jpg",
+              aiLabelled: true,
+            },
+            {
+              id: uid("sc"),
+              title: "The Heart of the Memory",
+              caption:
+                cleanTranslation.slice(0, 160) ||
+                "Draft illustration placeholder — awaits live image generation pipeline.",
+              imageUrl: "/images/landing/storyworld-frames.jpg",
+              aiLabelled: true,
+            },
+          ],
       consentRecorded: input.consentRecorded,
       storyboardApproved: false,
-      processingStages: [
-        { key: "audio_received", label: "Audio received", status: input.originalAudioUrl ? "completed" : "awaiting_backend" },
-        { key: "speech_transcription", label: "Speech transcription (Saaras)", status: input.originalTranscript.trim() ? "completed" : "awaiting_backend" },
-        { key: "language_translation", label: "Language translation (Mayura)", status: input.englishTranslation.trim() ? "completed" : "awaiting_backend" },
-        { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
-        { key: "scene_generation", label: "Scene generation", status: "awaiting_backend" },
-        { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
-        { key: "final_published", label: "Final story published", status: "pending" },
-      ],
+      processingStages: useRemoteDraft
+        ? [
+            { key: "audio_received", label: STORY_STEP_LABELS.audio_received, status: "pending" },
+            {
+              key: "speech_transcription",
+              label: STORY_STEP_LABELS.speech_transcription,
+              status: cleanTranscript ? "completed" : "pending",
+            },
+            {
+              key: "language_translation",
+              label: STORY_STEP_LABELS.language_translation,
+              status: cleanTranslation ? "completed" : "awaiting_backend",
+            },
+            {
+              key: "story_understanding",
+              label: STORY_STEP_LABELS.story_understanding,
+              status: "awaiting_backend",
+            },
+            {
+              key: "scene_generation",
+              label: STORY_STEP_LABELS.scene_generation,
+              status: "pending",
+            },
+            {
+              key: "narration_generation",
+              label: STORY_STEP_LABELS.narration_generation,
+              status: "awaiting_backend",
+            },
+            {
+              key: "final_published",
+              label: STORY_STEP_LABELS.final_published,
+              status: "awaiting_backend",
+            },
+          ]
+        : [
+            { key: "audio_received", label: "Audio received", status: input.originalAudioUrl ? "completed" : "awaiting_backend" },
+            { key: "speech_transcription", label: "Speech transcription (Saaras)", status: cleanTranscript ? "completed" : "awaiting_backend" },
+            { key: "language_translation", label: "Language translation (Mayura)", status: cleanTranslation ? "completed" : "awaiting_backend" },
+            { key: "story_understanding", label: "Story understanding (Sarvam 105B)", status: "awaiting_backend" },
+            { key: "scene_generation", label: "Scene generation", status: "awaiting_backend" },
+            { key: "narration_generation", label: "Narration generation (Bulbul)", status: "awaiting_backend" },
+            { key: "final_published", label: "Final story published", status: "pending" },
+          ],
       visibility: input.visibility,
       createdAt,
     };
-    commit(set, get, { stories: [project, ...get().stories] });
+    commit(set, get, { stories: [project, ...state.stories] });
+    const famId = state.family?.id;
+    if (useRemoteDraft && famId && input.consentRecorded) {
+      void remoteCreateStory(famId, {
+        title: project.title,
+        narratorName: project.narratorName,
+        originalLanguage: project.originalLanguage,
+        originalTranscript: project.originalTranscript,
+        englishTranslation: project.englishTranslation,
+        visibility: project.visibility,
+      }).then((res) => {
+        if (!res.ok || !res.data) {
+          set({
+            stories: get().stories.filter((st) => st.id !== project.id),
+            remoteSyncError: res.error?.message || "Could not create story on server.",
+          });
+          return;
+        }
+        const reconciled = mapStory(res.data);
+        set({
+          remoteSyncError: null,
+          stories: get().stories.map((st) => (st.id === project.id ? reconciled : st)),
+        });
+      });
+    }
     return project;
   },
 
+  createStoryProjectRemote: async (input) => {
+    const state = get();
+    const famId = state.family?.id;
+    if (!state.remoteSyncActive || state.mode === "demo" || !famId) {
+      const localStory = state.addStoryProject(input);
+      return { ok: true, story: localStory };
+    }
+    if (!input.consentRecorded) {
+      return { ok: false, error: "Explicit narrator consent is required." };
+    }
+    const cleanTranscript = input.originalTranscript.trim();
+    const cleanTranslation = input.englishTranslation.trim();
+    const res = await remoteCreateStory(famId, {
+      title: input.title.trim(),
+      narratorName: input.narratorName.trim() || "Family Elder",
+      originalLanguage: input.originalLanguage,
+      originalTranscript: cleanTranscript,
+      englishTranslation: cleanTranslation,
+      visibility: input.visibility,
+    });
+    if (!res.ok || !res.data) {
+      const msg = res.error?.message || "Could not save story draft to backend.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    const reconciled = mapStory(res.data);
+    set({
+      remoteSyncError: null,
+      stories: [reconciled, ...get().stories.filter((st) => st.id !== reconciled.id)],
+    });
+    return { ok: true, story: reconciled };
+  },
+
+  reconcileStory: (storyId, patch) => {
+    set({
+      stories: get().stories.map((st) => (st.id === storyId ? { ...st, ...patch } : st)),
+    });
+  },
+
+  updateStoryProcessingStep: (storyId, updatedStep) => {
+    set({
+      stories: get().stories.map((st) => {
+        if (st.id !== storyId) return st;
+        const existing = st.processingStages ?? [];
+        const hasMatch = existing.some((s) => s.key === updatedStep.key);
+        const nextStages = hasMatch
+          ? existing.map((s) => (s.key === updatedStep.key ? { ...s, ...updatedStep } : s))
+          : [...existing, updatedStep];
+        return { ...st, processingStages: nextStages };
+      }),
+    });
+  },
+
   approveStoryboard: (storyId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       stories: get().stories.map((st) =>
         st.id === storyId ? { ...st, storyboardApproved: true } : st,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteApproveStoryboard(famId, storyId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   deleteStoryProject: (storyId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       stories: get().stories.filter((st) => st.id !== storyId),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteDeleteStory(famId, storyId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
-  runScamCheck: (submittedText, imagePreviewName, submittedUrl) => {
-    const combined = [submittedText, submittedUrl].filter(Boolean).join(" ").trim();
+  runScamCheck: (submittedText, imagePreviewName, submittedUrl, meta) => {
+    const safePreview = submittedText.replace(/\b\d{4,}\b/g, "[REDACTED]");
+    const combined = [safePreview, submittedUrl].filter(Boolean).join(" ").trim();
     const result = analyzeSuspiciousContent(combined, imagePreviewName);
     const record: ScamCheckRecord = {
       id: uid("scm"),
       ...result,
+      submittedText: safePreview,
       submittedUrl: submittedUrl?.trim() || undefined,
+      sender: meta?.sender?.trim() || undefined,
+      channel: meta?.channel ?? "unknown",
       createdAt: nowIso(),
     };
     commit(set, get, { scamChecks: [record, ...get().scamChecks] });
+    if (get().remoteSyncActive) {
+      void remoteAnalyzeSafety({
+        text: submittedText,
+        url: submittedUrl,
+        sender: meta?.sender?.trim() || undefined,
+        channel: meta?.channel ?? "unknown",
+        language: get().settings.preferredLanguage,
+      }).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+          const serverConf = typeof res.data?.confidence === "number" ? res.data.confidence : undefined;
+          const serverRisk = res.data?.riskCategory;
+          const serverSrc = res.data?.analysisSource;
+          const serverExplanation =
+            typeof res.data?.explanation === "string" ? res.data.explanation : undefined;
+          const serverIndicators = Array.isArray(res.data?.indicators)
+            ? res.data.indicators.filter((x): x is string => typeof x === "string")
+            : undefined;
+          const serverSteps = Array.isArray(res.data?.safeNextSteps)
+            ? res.data.safeNextSteps.filter((x): x is string => typeof x === "string")
+            : undefined;
+          const mappedRisk =
+            serverRisk === "high_risk"
+              ? "high"
+              : serverRisk === "needs_attention"
+                ? "caution"
+                : serverRisk === "low_risk"
+                  ? "low"
+                  : record.riskLevel;
+          set({
+            scamChecks: get().scamChecks.map((sc) =>
+              sc.id === record.id
+                ? {
+                    ...sc,
+                    id: serverId ?? sc.id,
+                    riskLevel: mappedRisk,
+                    confidence: serverConf ?? sc.confidence,
+                    analysisSource: serverSrc === "sarvam-105b" ? "sarvam-105b" : sc.analysisSource,
+                    explanation: serverExplanation ?? sc.explanation,
+                    indicators: serverIndicators ?? sc.indicators,
+                    safeNextSteps: serverSteps ?? sc.safeNextSteps,
+                  }
+                : sc,
+            ),
+          });
+        });
+      });
+    }
     return record;
   },
 
   shareScamCheck: (checkId, memberName) => {
+    const synced = get().remoteSyncActive && get().mode !== "demo";
     commit(set, get, {
       scamChecks: get().scamChecks.map((sc) =>
         sc.id === checkId ? { ...sc, sharedWithMemberName: memberName } : sc,
@@ -1070,8 +1776,12 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       notifications: [
         {
           id: uid("ntf"),
-          title: `Marked scam check to share with ${memberName}`,
-          detail: "Recorded locally. Live encrypted push delivery activates when backend APIs are connected.",
+          title: synced
+            ? `Shared safety warning with ${memberName}`
+            : `Marked scam check to share with ${memberName}`,
+          detail: synced
+            ? "Minimized summary shared privately inside your family circle (no OTPs or raw numbers)."
+            : "Recorded locally in this browser workspace.",
           href: "/app/safety",
           read: false,
           createdAt: nowIso(),
@@ -1085,6 +1795,9 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
     commit(set, get, {
       scamChecks: get().scamChecks.filter((sc) => sc.id !== checkId),
     });
+    if (get().remoteSyncActive) {
+      void remoteDeleteSafety(checkId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   addDocument: (input) => {
@@ -1109,18 +1822,27 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
     commit(set, get, {
       documents: get().documents.filter((d) => d.id !== docId),
     });
+    if (get().remoteSyncActive) {
+      void remoteDeleteDocument(docId).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   markNotificationRead: (id) => {
     commit(set, get, {
       notifications: get().notifications.map((n) => (n.id === id ? { ...n, read: true } : n)),
     });
+    if (get().remoteSyncActive) {
+      void remoteMarkNotificationRead(id).then((res) => handleRemoteResult(set, res));
+    }
   },
 
   markAllNotificationsRead: () => {
     commit(set, get, {
       notifications: get().notifications.map((n) => ({ ...n, read: true })),
     });
+    if (get().remoteSyncActive) {
+      void remoteMarkAllNotificationsRead().then((res) => handleRemoteResult(set, res));
+    }
   },
 
   appendConversationMessage: (msg) => {
@@ -1139,13 +1861,26 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
   },
 
   updateSettings: (patch) => {
-    commit(set, get, {
-      settings: {
-        ...get().settings,
-        ...patch,
-        // Hard safety invariant: voice cloning stays OFF
-        voiceCloningEnabled: false,
-      },
-    });
+    const nextSettings: PortalUserSettings = {
+      ...get().settings,
+      ...patch,
+      // Hard safety invariant: voice cloning stays OFF
+      voiceCloningEnabled: false,
+    };
+    commit(set, get, { settings: nextSettings });
+    if (get().remoteSyncActive) {
+      void remoteUpdateProfile({
+        displayName: nextSettings.displayName || undefined,
+        preferredLanguage: nextSettings.preferredLanguage,
+        timeZone: nextSettings.timeZone,
+        theme: nextSettings.theme,
+        accessibility: {
+          largeText: nextSettings.largeTextMode,
+          simplifiedMode: nextSettings.simplifiedElderMode,
+          reducedMotion: Boolean(nextSettings.reducedMotionPref),
+          highContrast: Boolean(nextSettings.highContrastMode),
+        },
+      }).then((res) => handleRemoteResult(set, res));
+    }
   },
 }));

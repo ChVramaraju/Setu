@@ -11,13 +11,18 @@ interface VoiceWaveformProps {
 }
 
 export function VoiceWaveform({ state, level, className = "" }: VoiceWaveformProps) {
-  const isAnimated = state === "listening" || state === "speaking" || state === "thinking";
+  const isAnimated =
+    state === "listening" ||
+    state === "speaking" ||
+    state === "thinking" ||
+    state === "processing" ||
+    state === "generating";
   const baseEnergy =
     state === "speaking"
       ? 0.68
       : state === "listening"
         ? Math.max(0.28, level)
-        : state === "thinking"
+        : state === "thinking" || state === "processing" || state === "generating"
           ? 0.45
           : 0.14;
 

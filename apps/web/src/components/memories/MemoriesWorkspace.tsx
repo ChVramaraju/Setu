@@ -7,6 +7,7 @@ import {
   ArrowRight,
   BookOpen,
   Mic,
+  Pencil,
   Plus,
   Search,
   Square,
@@ -17,6 +18,7 @@ import type { SupportedLocale } from "@setu/shared-types";
 import { getLocaleOption, SETU_LOCALES } from "@/lib/portal/languages";
 import type { MemoryCategory } from "@/lib/portal/types";
 import { usePortalContext } from "@/components/portal/PortalContext";
+import { remoteGetMemoryAudioUrl } from "@/services/portal-sync";
 import { usePortalStore } from "@/stores/portal-store";
 
 const CATEGORIES: Array<{ value: MemoryCategory | "all"; label: string }> = [
@@ -30,12 +32,19 @@ const CATEGORIES: Array<{ value: MemoryCategory | "all"; label: string }> = [
 ];
 
 export function MemoriesWorkspace() {
-  const { basePath } = usePortalContext();
+  const { demoMode, basePath, showToast } = usePortalContext();
   const memories = usePortalStore((s) => s.memories);
+  const remoteSyncActive = usePortalStore((s) => s.remoteSyncActive);
   const settings = usePortalStore((s) => s.settings);
   const addMemory = usePortalStore((s) => s.addMemory);
+  const updateMemory = usePortalStore((s) => s.updateMemory);
   const toggleMemoryFavorite = usePortalStore((s) => s.toggleMemoryFavorite);
   const deleteMemory = usePortalStore((s) => s.deleteMemory);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editTranslation, setEditTranslation] = useState("");
+  const [editVisibility, setEditVisibility] = useState<"family" | "private">("family");
 
   const [query, setQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<MemoryCategory | "all">("all");
@@ -54,6 +63,9 @@ export function MemoriesWorkspace() {
   const [tagsText, setTagsText] = useState("");
   const [visibility, setVisibility] = useState<"family" | "private">("family");
   const [audioDataUrl, setAudioDataUrl] = useState<string | undefined>();
+  const [audioBlob, setAudioBlob] = useState<Blob | undefined>();
+  const [signedAudioUrls, setSignedAudioUrls] = useState<Record<string, string>>({});
+  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recError, setRecError] = useState<string | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -102,6 +114,7 @@ export function MemoriesWorkspace() {
       rec.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(chunksRef.current, { type: "audio/webm" });
+        setAudioBlob(blob);
         const reader = new FileReader();
         reader.onloadend = () => {
           if (typeof reader.result === "string") setAudioDataUrl(reader.result);
@@ -127,6 +140,7 @@ export function MemoriesWorkspace() {
       originalText,
       translatedText: translatedText || undefined,
       audioDataUrl,
+      audioBlob,
       visibility,
       tags: tagsText
         .split(",")
@@ -138,6 +152,7 @@ export function MemoriesWorkspace() {
     setTranslatedText("");
     setTagsText("");
     setAudioDataUrl(undefined);
+    setAudioBlob(undefined);
     setShowComposer(false);
   };
 
@@ -274,7 +289,16 @@ export function MemoriesWorkspace() {
             </select>
           </div>
           {recError && <p className="text-xs text-[#C87958]">{recError}</p>}
-          {audioDataUrl && <audio controls src={audioDataUrl} className="h-9 w-full max-w-sm" />}
+          {audioDataUrl && (
+            <div className="space-y-1">
+              <audio controls src={audioDataUrl} className="h-9 w-full max-w-sm" />
+              {!demoMode && remoteSyncActive && (
+                <p className="text-[0.68rem] text-[#F4D69A]/76">
+                  Audio uploads privately to Supabase Storage (setu-memories) under your family RLS when you save.
+                </p>
+              )}
+            </div>
+          )}
           <div className="flex flex-wrap gap-2.5">
             <button type="submit" className="landing-cta-gold min-h-10 px-5 text-xs">Save memory</button>
             <button
@@ -415,6 +439,19 @@ export function MemoriesWorkspace() {
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
+                      onClick={() => {
+                        setEditingId(mem.id);
+                        setEditTitle(mem.title);
+                        setEditTranslation(mem.translatedText ?? "");
+                        setEditVisibility(mem.visibility);
+                      }}
+                      aria-label={`Edit memory "${mem.title}"`}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#D6A45F]/28 text-[#F4D69A] hover:border-[#F4D69A]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => toggleMemoryFavorite(mem.id)}
                       aria-label={mem.favorite ? `Remove "${mem.title}" from favorites` : `Favorite "${mem.title}"`}
                       className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#D6A45F]/28 text-[#F4D69A] hover:border-[#F4D69A]"
@@ -432,6 +469,61 @@ export function MemoriesWorkspace() {
                   </div>
                 </div>
 
+                {editingId === mem.id && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!editTitle.trim()) return;
+                      updateMemory(mem.id, {
+                        title: editTitle.trim(),
+                        translatedText: editTranslation.trim() || undefined,
+                        visibility: editVisibility,
+                      });
+                      setEditingId(null);
+                      showToast("Memory updated.", "success");
+                    }}
+                    className="mt-3 space-y-2 rounded-2xl border border-[#D6A45F]/26 bg-[#081522]/70 p-3 text-xs"
+                  >
+                    <input
+                      type="text"
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      placeholder="Memory title"
+                      className="portal-input py-1.5 text-xs"
+                      required
+                    />
+                    <textarea
+                      rows={2}
+                      value={editTranslation}
+                      onChange={(e) => setEditTranslation(e.target.value)}
+                      placeholder="Optional translation (original elder text stays untouched)"
+                      className="portal-input py-1.5 text-xs"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <select
+                        value={editVisibility}
+                        onChange={(e) => setEditVisibility(e.target.value as "family" | "private")}
+                        className="portal-input max-w-[160px] py-1 text-xs"
+                      >
+                        <option value="family" className="bg-[#081522]">Family Circle</option>
+                        <option value="private" className="bg-[#081522]">Private</option>
+                      </select>
+                      <div className="flex gap-2">
+                        <button type="submit" className="landing-cta-gold min-h-8 px-3 text-[0.7rem]">
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="landing-cta-outline min-h-8 px-3 text-[0.7rem]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
+
                 <p className="mt-3 text-sm leading-relaxed text-[#F3E7D4]/88">
                   {mem.originalText}
                 </p>
@@ -440,9 +532,37 @@ export function MemoriesWorkspace() {
                     {mem.translatedText}
                   </p>
                 )}
-                {mem.audioDataUrl && (
-                  <audio controls src={mem.audioDataUrl} className="mt-3 h-9 w-full" />
-                )}
+                {(mem.audioDataUrl || signedAudioUrls[mem.id]) ? (
+                  <audio
+                    controls
+                    src={mem.audioDataUrl || signedAudioUrls[mem.id]}
+                    className="mt-3 h-9 w-full"
+                  />
+                ) : mem.hasAudio && !demoMode && remoteSyncActive ? (
+                  <button
+                    type="button"
+                    disabled={loadingAudioId === mem.id}
+                    onClick={() => {
+                      setLoadingAudioId(mem.id);
+                      void remoteGetMemoryAudioUrl(mem.familyId, mem.id).then((res) => {
+                        setLoadingAudioId(null);
+                        if (!res.ok || !res.data?.signedUrl) {
+                          showToast(
+                            res.error?.message || "Could not load private voice memory audio.",
+                            "caution",
+                          );
+                          return;
+                        }
+                        const url = res.data.signedUrl;
+                        setSignedAudioUrls((prev) => ({ ...prev, [mem.id]: url }));
+                      });
+                    }}
+                    className="mt-3 inline-flex min-h-9 items-center gap-2 rounded-full border border-[#D6A45F]/36 bg-[#081522]/65 px-4 text-xs font-medium text-[#F4D69A] hover:border-[#F4D69A] disabled:opacity-50"
+                  >
+                    <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                    {loadingAudioId === mem.id ? "Loading voice clip..." : "Load private voice clip"}
+                  </button>
+                ) : null}
                 {mem.tags.length > 0 && (
                   <div className="mt-4 flex flex-wrap gap-1.5 pt-2">
                     {mem.tags.map((tag) => (

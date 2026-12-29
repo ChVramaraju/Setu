@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { ArrowLeft, Gamepad2, RotateCcw, Sparkles, Trophy } from "lucide-react";
 import { usePortalContext } from "@/components/portal/PortalContext";
+import { remoteListFunActivities } from "@/services/portal-sync";
 
 type QuizLang = "en" | "hi" | "te";
 type FunTab = "quiz" | "guess" | "prompts";
@@ -65,7 +66,7 @@ const STORY_PROMPTS = [
 ];
 
 export function FunWorkspace() {
-  const { basePath } = usePortalContext();
+  const { demoMode, basePath } = usePortalContext();
   const [tab, setTab] = useState<FunTab>("quiz");
   const [lang, setLang] = useState<QuizLang>("en");
   const [qIdx, setQIdx] = useState(0);
@@ -76,7 +77,30 @@ export function FunWorkspace() {
   const [guessIdx, setGuessIdx] = useState(0);
   const [revealClue, setRevealClue] = useState(false);
   const [promptIdx, setPromptIdx] = useState(0);
+  const [extraPrompts, setExtraPrompts] = useState<string[]>([]);
+  const [apiLoaded, setApiLoaded] = useState(false);
 
+  useEffect(() => {
+    if (demoMode) return;
+    let cancelled = false;
+    void remoteListFunActivities().then((res) => {
+      if (cancelled || !res.ok || !res.data) return;
+      const promptsRaw = res.data.storyPrompts;
+      if (Array.isArray(promptsRaw)) {
+        setExtraPrompts(
+          promptsRaw
+            .map((p) => (typeof p === "string" ? p : ""))
+            .filter((p) => p.length > 0 && !STORY_PROMPTS.includes(p)),
+        );
+      }
+      setApiLoaded(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode]);
+
+  const allPrompts = extraPrompts.length > 0 ? [...STORY_PROMPTS, ...extraPrompts] : STORY_PROMPTS;
   const current = QUIZ_ITEMS[qIdx];
 
   const handlePick = (idx: number) => {
@@ -283,17 +307,24 @@ export function FunWorkspace() {
 
       {tab === "prompts" && (
         <section className="portal-surface-elevated rounded-3xl p-6 space-y-4">
-          <div className="flex items-center gap-2 text-xs font-medium text-[#F4D69A]">
-            <Sparkles className="h-4 w-4" aria-hidden="true" />
-            <span>Storytelling prompt for tonight&apos;s call</span>
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#F4D69A]">
+            <span className="inline-flex items-center gap-2">
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              Storytelling prompt for tonight&apos;s call
+            </span>
+            {apiLoaded && (
+              <span className="rounded-full border border-[#D6A45F]/24 bg-[#081522]/60 px-2 py-0.5 text-[0.65rem] text-[#F4D69A]/82">
+                Synced library
+              </span>
+            )}
           </div>
           <p className="font-[family-name:var(--font-display)] text-2xl italic leading-snug text-[#F3E7D4]">
-            &ldquo;{STORY_PROMPTS[promptIdx]}&rdquo;
+            &ldquo;{allPrompts[promptIdx % allPrompts.length]}&rdquo;
           </p>
           <div className="flex flex-wrap gap-2.5">
             <button
               type="button"
-              onClick={() => setPromptIdx((i) => (i + 1) % STORY_PROMPTS.length)}
+              onClick={() => setPromptIdx((i) => (i + 1) % allPrompts.length)}
               className="landing-cta-gold min-h-10 px-5 text-xs"
             >
               Shuffle prompt

@@ -20,6 +20,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   oauth_exchange_failed: "Google sign-in could not be completed. Please try again.",
   missing_auth_code: "Missing authentication code from the provider. Please try again.",
   missing_pkce_verifier: "Sign-in session expired before completion. Please try again.",
+  recovery_expired: "This password recovery link has expired or was already used. Please request a fresh link.",
+  verification_failed: "This email verification link has expired or could not be confirmed. Please sign up again or request a new link.",
   auth_unavailable: "The authentication service could not be reached right now.",
   oauth_failed: "Google sign-in failed. Please try again or use your email address.",
 };
