@@ -379,11 +379,21 @@ function mapDocument(row: Row): DocumentRecord {
   const srcRaw = ext ? str(ext.source, "local-extraction") : "local-extraction";
   const sourceLabel: DocumentRecord["sourceLabel"] =
     srcRaw === "sarvam-105b" ||
+    srcRaw === "sarvam-vision" ||
     srcRaw === "local-pdf-text" ||
     srcRaw === "windows-local-ocr" ||
     srcRaw === "ocr-required"
       ? srcRaw
       : "local-extraction";
+  const rawRefs = ext && Array.isArray(ext.page_references) ? (ext.page_references as Row[]) : [];
+  const pageReferences = rawRefs
+    .filter((r) => r && typeof r === "object")
+    .map((r) => ({
+      page: num(r.page, 1),
+      chars: typeof r.chars === "number" ? r.chars : undefined,
+      method: optStr(r.method),
+      excerpt: optStr(r.excerpt),
+    }));
   return {
     id: str(row.id),
     fileName: str(row.file_name),
@@ -395,10 +405,12 @@ function mapDocument(row: Row): DocumentRecord {
     plainSummary: ext
       ? str(ext.summary, "Extraction summary stored privately.")
       : "Uploaded metadata stored privately. Extract text to review a summary.",
+    summaryLanguage: ext ? (optStr(ext.summary_language) as SupportedLocale | undefined) : undefined,
     detectedDates: ext ? arrStr(ext.detected_dates) : [],
     detectedAmounts: ext ? arrStr(ext.detected_amounts) : [],
     importantClauses: ext ? arrStr(ext.important_clauses) : [],
     questionsForPro: ext ? arrStr(ext.questions_for_professional) : [],
+    pageReferences,
     sourceLabel,
     createdAt: str(row.created_at, new Date().toISOString()),
   };
@@ -838,11 +850,12 @@ export async function remoteGetStoryNarrationAudio(storyId: string) {
   }>(`/api/v1/stories/${storyId}/narration-audio`);
 }
 
-export async function remoteExtractDocumentFile(formData: FormData) {
+export async function remoteExtractDocumentFile(formData: FormData, signal?: AbortSignal) {
   try {
     const resp = await fetch("/api/v1/documents/extract-file", {
       method: "POST",
       body: formData,
+      signal,
     });
     const data = (await resp.json().catch(() => null)) as Row | null;
     if (!resp.ok || !data) {
@@ -861,26 +874,130 @@ export async function remoteExtractDocumentFile(formData: FormData) {
       };
     }
     return { ok: true, data, error: null };
-  } catch {
+  } catch (err) {
+    const aborted = err instanceof DOMException && err.name === "AbortError";
     return {
       ok: false,
       data: null,
       error: {
-        code: "NETWORK_ERROR",
-        message: "Unable to reach document extraction endpoint.",
-        status: 502,
-        retryable: true,
+        code: aborted ? "ABORTED" : "NETWORK_ERROR",
+        message: aborted ? "Upload cancelled." : "Unable to reach document extraction endpoint.",
+        status: aborted ? 499 : 502,
+        retryable: !aborted,
       },
     };
   }
 }
 
-export async function remoteAskDocument(docId: string, question: string) {
-  return setuApiRequest<Row>(`/api/v1/documents/${docId}/ask`, {
+export async function remoteGetDocumentDownloadUrl(docId: string) {
+  return setuApiRequest<{
+    documentId?: string;
+    signedDownloadUrl?: string | null;
+    expiresInSeconds?: number | null;
+    note?: string | null;
+  }>(`/api/v1/documents/${docId}/download-url`);
+}
+
+export async function remoteRunDocumentOcr(docId: string) {
+  return setuApiRequest<Row>(`/api/v1/documents/${docId}/ocr-job`, {
     method: "POST",
-    body: { question },
     timeoutMs: 42_000,
   });
+}
+
+export async function remoteAskDocument(
+  docId: string,
+  question: string,
+  language: SupportedLocale = "en-IN",
+) {
+  return setuApiRequest<Row>(`/api/v1/documents/${docId}/ask`, {
+    method: "POST",
+    body: { question, language },
+    timeoutMs: 42_000,
+  });
+}
+
+export async function remoteUpdateCommitment(
+  familyId: string,
+  commitmentId: string,
+  payload: {
+    title?: string;
+    requestedBy?: string;
+    dueLabel?: string;
+    category?: CommitmentItem["category"];
+    visibility?: "family" | "private";
+  },
+) {
+  return setuApiRequest<Row>(`/api/v1/families/${familyId}/commitments/${commitmentId}`, {
+    method: "PATCH",
+    body: payload,
+  });
+}
+
+export async function remoteUpdateMemory(
+  familyId: string,
+  memoryId: string,
+  payload: {
+    title?: string;
+    translatedText?: string;
+    visibility?: "family" | "private";
+    tags?: string[];
+  },
+) {
+  return setuApiRequest<Row>(`/api/v1/families/${familyId}/memories/${memoryId}`, {
+    method: "PATCH",
+    body: payload,
+  });
+}
+
+export async function remoteListReminders(familyId: string) {
+  return setuApiRequest<{ items?: Row[] }>(`/api/v1/families/${familyId}/reminders`);
+}
+
+export async function remoteCreateReminder(
+  familyId: string,
+  payload: {
+    title: string;
+    scheduleLabel: string;
+    channel?: "in-app" | "push";
+    category?: "medication" | "appointment" | "birthday" | "bill" | "general";
+    enabled?: boolean;
+  },
+) {
+  return setuApiRequest<Row>(`/api/v1/families/${familyId}/reminders`, {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function remoteDeleteReminder(familyId: string, reminderId: string) {
+  return setuApiRequest<Row>(`/api/v1/families/${familyId}/reminders/${reminderId}`, {
+    method: "DELETE",
+  });
+}
+
+export async function remoteDeliverReminder(familyId: string, reminderId: string) {
+  return setuApiRequest<Row>(`/api/v1/families/${familyId}/reminders/${reminderId}/deliver`, {
+    method: "POST",
+  });
+}
+
+export async function remoteRequestDataExport() {
+  return setuApiRequest<Row>("/api/v1/me/export-requests", { method: "POST" });
+}
+
+export async function remoteRequestAccountDeletion(
+  scope: "account" | "family_data" | "voice_assets" | "documents" = "account",
+  reason?: string,
+) {
+  return setuApiRequest<Row>("/api/v1/me/deletion-requests", {
+    method: "POST",
+    body: { scope, ...(reason ? { reason } : {}) },
+  });
+}
+
+export async function remoteListFunActivities() {
+  return setuApiRequest<Row>("/api/v1/fun/activities");
 }
 
 export async function remoteCompareDocuments(documentAId: string, documentBId: string) {

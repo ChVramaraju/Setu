@@ -210,12 +210,16 @@ export interface DocumentRecord {
   detectedAmounts: string[];
   importantClauses?: string[];
   summaryLanguage?: SupportedLocale;
-  pageReferences?: Array<{ page: number; excerpt: string }>;
+  pageReferences?: Array<{ page: number; chars?: number; method?: string; excerpt?: string }>;
   plainSummary: string;
   questionsForPro: string[];
   visibility: "private" | "family";
+  storageUploaded?: boolean;
+  storageError?: string | null;
+  ocrJobId?: string | null;
   sourceLabel:
     | "sarvam-105b"
+    | "sarvam-vision"
     | "local-extraction"
     | "local-pdf-text"
     | "windows-local-ocr"

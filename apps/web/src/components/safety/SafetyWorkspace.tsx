@@ -288,25 +288,32 @@ export function SafetyWorkspace() {
                 <Share2 className="h-3.5 w-3.5 text-[#F4D69A]" aria-hidden="true" />
                 {check.sharedWithMemberName ? (
                   <span className="text-[#F4D69A]">
-                    Marked to share with {check.sharedWithMemberName} (local note)
+                    {!demoMode && remoteSyncActive
+                      ? `Shared safely with ${check.sharedWithMemberName}`
+                      : `Marked to share with ${check.sharedWithMemberName} (local note)`}
                   </span>
                 ) : trustedMembers.length > 0 ? (
-                  trustedMembers.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() =>
-                        setPendingShare({
-                          checkId: check.id,
-                          memberName: m.name,
-                          memberUserId: m.userId,
-                        })
-                      }
-                      className="rounded-full border border-[#D6A45F]/32 px-3 py-1 text-[0.7rem] text-[#F3E7D4] hover:border-[#F4D69A]"
-                    >
-                      Share with {m.name}
-                    </button>
-                  ))
+                  trustedMembers.map((m) => {
+                    const awaitingServerId =
+                      !demoMode && remoteSyncActive && check.id.startsWith("scm_");
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={awaitingServerId}
+                        onClick={() =>
+                          setPendingShare({
+                            checkId: check.id,
+                            memberName: m.name,
+                            memberUserId: m.userId,
+                          })
+                        }
+                        className="rounded-full border border-[#D6A45F]/32 px-3 py-1 text-[0.7rem] text-[#F3E7D4] hover:border-[#F4D69A] disabled:opacity-45"
+                      >
+                        {awaitingServerId ? "Saving check..." : `Share with ${m.name}`}
+                      </button>
+                    );
+                  })
                 ) : (
                   <span className="text-[#F3E7D4]/56">
                     Add a trusted relative in Family Circle to share checks quickly.

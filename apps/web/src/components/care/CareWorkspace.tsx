@@ -1,16 +1,18 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
   ArrowLeft,
+  Bell,
   CalendarDays,
   CheckCircle2,
   Circle,
   List,
   Phone,
   Plus,
+  Send,
   ShieldAlert,
   Trash2,
   XCircle,
@@ -18,10 +20,26 @@ import {
 import { usePortalContext } from "@/components/portal/PortalContext";
 import { IntegrationBadge } from "@/components/portal/ui/States";
 import type { CommitmentItem, FamilyEvent } from "@/lib/portal/types";
+import {
+  remoteCreateReminder,
+  remoteDeleteReminder,
+  remoteDeliverReminder,
+  remoteListReminders,
+} from "@/services/portal-sync";
 import { usePortalStore } from "@/stores/portal-store";
 
+interface ReminderRow {
+  id: string;
+  title: string;
+  schedule_label: string;
+  category: string;
+  enabled: boolean;
+}
+
 export function CareWorkspace() {
-  const { basePath, showToast } = usePortalContext();
+  const { demoMode, basePath, showToast } = usePortalContext();
+  const family = usePortalStore((s) => s.family);
+  const remoteSyncActive = usePortalStore((s) => s.remoteSyncActive);
   const commitments = usePortalStore((s) => s.commitments);
   const events = usePortalStore((s) => s.events);
   const careNotes = usePortalStore((s) => s.careNotes ?? []);
@@ -55,6 +73,77 @@ export function CareWorkspace() {
   const [ecName, setEcName] = useState("");
   const [ecRelation, setEcRelation] = useState("");
   const [ecPhone, setEcPhone] = useState("");
+
+  const [reminders, setReminders] = useState<ReminderRow[]>([]);
+  const [remTitle, setRemTitle] = useState("");
+  const [remSchedule, setRemSchedule] = useState("Daily · 8:00 AM");
+  const [remCategory, setRemCategory] = useState<"medication" | "appointment" | "birthday" | "bill" | "general">("medication");
+
+  useEffect(() => {
+    if (demoMode || !remoteSyncActive || !family?.id) return;
+    let cancelled = false;
+    void remoteListReminders(family.id).then((res) => {
+      if (cancelled || !res.ok || !Array.isArray(res.data?.items)) return;
+      setReminders(
+        res.data.items.map((r) => ({
+          id: String(r.id ?? ""),
+          title: String(r.title ?? "Reminder"),
+          schedule_label: String(r.schedule_label ?? "Once"),
+          category: String(r.category ?? "general"),
+          enabled: r.enabled !== false,
+        })),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode, family?.id, remoteSyncActive]);
+
+  const handleAddReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!remTitle.trim() || !family?.id || demoMode || !remoteSyncActive) return;
+    const res = await remoteCreateReminder(family.id, {
+      title: remTitle.trim(),
+      scheduleLabel: remSchedule.trim() || "Once",
+      category: remCategory,
+    });
+    if (!res.ok || !res.data) {
+      showToast(res.error?.message || "Could not create reminder.", "caution");
+      return;
+    }
+    setReminders((prev) => [
+      {
+        id: String(res.data?.id ?? ""),
+        title: String(res.data?.title ?? remTitle.trim()),
+        schedule_label: String(res.data?.schedule_label ?? remSchedule.trim()),
+        category: String(res.data?.category ?? remCategory),
+        enabled: true,
+      },
+      ...prev,
+    ]);
+    setRemTitle("");
+    showToast("In-app reminder saved to Supabase.", "success");
+  };
+
+  const handleDeliverReminder = async (id: string) => {
+    if (!family?.id) return;
+    const res = await remoteDeliverReminder(family.id, id);
+    if (!res.ok) {
+      showToast(res.error?.message || "Could not send reminder notification.", "caution");
+      return;
+    }
+    showToast("In-app reminder notification sent to Activity bell.", "success");
+  };
+
+  const handleDeleteReminder = async (id: string) => {
+    if (!family?.id) return;
+    const res = await remoteDeleteReminder(family.id, id);
+    if (!res.ok) {
+      showToast(res.error?.message || "Could not delete reminder.", "caution");
+      return;
+    }
+    setReminders((prev) => prev.filter((r) => r.id !== id));
+  };
 
   const visibleCommitments = useMemo(
     () =>
@@ -422,12 +511,107 @@ export function CareWorkspace() {
         </section>
       </div>
 
+      {/* Scheduled In-App Reminders (Backend-backed in production) */}
+      {!demoMode && remoteSyncActive && family?.id && (
+        <section className="portal-surface rounded-3xl p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-[#F4D69A]" aria-hidden="true" />
+              <h2 className="font-[family-name:var(--font-display)] text-xl font-medium text-[#F3E7D4]">
+                In-App Reminders
+              </h2>
+            </div>
+            <IntegrationBadge label="Synced with Supabase" tone="local" />
+          </div>
+          <form onSubmit={(e) => void handleAddReminder(e)} className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_180px_150px_auto]">
+            <input
+              id="care-rem-title"
+              name="reminderTitle"
+              type="text"
+              value={remTitle}
+              onChange={(e) => setRemTitle(e.target.value)}
+              placeholder="e.g., Morning BP tablet"
+              className="portal-input text-xs"
+              required
+            />
+            <input
+              id="care-rem-schedule"
+              name="reminderSchedule"
+              type="text"
+              value={remSchedule}
+              onChange={(e) => setRemSchedule(e.target.value)}
+              placeholder="Daily · 8:00 AM"
+              className="portal-input text-xs"
+            />
+            <select
+              id="care-rem-cat"
+              name="reminderCategory"
+              aria-label="Reminder category"
+              value={remCategory}
+              onChange={(e) =>
+                setRemCategory(e.target.value as "medication" | "appointment" | "birthday" | "bill" | "general")
+              }
+              className="portal-input text-xs"
+            >
+              <option value="medication" className="bg-[#081522]">Medication</option>
+              <option value="appointment" className="bg-[#081522]">Appointment</option>
+              <option value="birthday" className="bg-[#081522]">Birthday</option>
+              <option value="bill" className="bg-[#081522]">Bill</option>
+              <option value="general" className="bg-[#081522]">General</option>
+            </select>
+            <button type="submit" className="landing-cta-gold min-h-9 px-4 text-xs">
+              Add
+            </button>
+          </form>
+          {reminders.length === 0 ? (
+            <p className="text-xs text-[#F3E7D4]/58">No saved in-app reminders yet.</p>
+          ) : (
+            <ul className="space-y-2 text-xs">
+              {reminders.map((r) => (
+                <li
+                  key={r.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D6A45F]/16 bg-[#081522]/52 px-3.5 py-2.5"
+                >
+                  <div>
+                    <p className="font-medium text-[#F3E7D4]">{r.title}</p>
+                    <p className="text-[0.68rem] text-[#F4D69A]/78">
+                      {r.schedule_label} · {r.category} · in-app only
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDeliverReminder(r.id)}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#D6A45F]/32 px-2.5 py-1 text-[0.68rem] text-[#F4D69A] hover:border-[#F4D69A]"
+                    >
+                      <Send className="h-3 w-3" aria-hidden="true" />
+                      Send now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteReminder(r.id)}
+                      aria-label={`Delete reminder "${r.title}"`}
+                      className="text-[#C87958]/80 hover:text-[#C87958]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
       {/* Caregiver Notes & Trusted/Emergency Contacts */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <section className="portal-surface rounded-3xl p-5 sm:p-6 space-y-4">
-          <h2 className="font-[family-name:var(--font-display)] text-xl font-medium text-[#F3E7D4]">
-            Caregiver &amp; Family Notes
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-[family-name:var(--font-display)] text-xl font-medium text-[#F3E7D4]">
+              Caregiver &amp; Family Notes
+            </h2>
+            <IntegrationBadge label="Local browser note" tone="demo" />
+          </div>
           <form
             onSubmit={(e) => {
               e.preventDefault();

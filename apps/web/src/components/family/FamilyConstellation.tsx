@@ -61,10 +61,15 @@ function layoutMembers(members: FamilyMember[], cx: number, cy: number): PlacedN
   };
 
   if (!hasGenerations) {
+    if (members.length === 2) {
+      placed.push(toNode(members[0], cx - 168, cy + 4, tierFor(members[0])));
+      placed.push(toNode(members[1], cx + 168, cy + 4, tierFor(members[1])));
+      return placed;
+    }
     members.forEach((m, idx) => {
       const angle = (idx / Math.max(1, members.length)) * Math.PI * 2 - Math.PI / 2;
-      const rx = members.length > 5 ? 168 : 138;
-      const ry = members.length > 5 ? 118 : 108;
+      const rx = members.length > 5 ? 174 : 158;
+      const ry = members.length > 5 ? 124 : 118;
       placed.push(toNode(m, cx + Math.cos(angle) * rx, cy + Math.sin(angle) * ry, tierFor(m)));
     });
     return placed;

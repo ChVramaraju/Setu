@@ -1,15 +1,17 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { ArrowLeft, FileText, Mic, Search, Trash2, Upload } from "lucide-react";
+import { ArrowLeft, Download, FileText, Mic, ScanSearch, Search, Trash2, Upload, X } from "lucide-react";
 import type { SupportedLocale } from "@setu/shared-types";
 import { SETU_LOCALES } from "@/lib/portal/languages";
 import {
   remoteAskDocument,
   remoteCompareDocuments,
   remoteExtractDocumentFile,
+  remoteGetDocumentDownloadUrl,
+  remoteRunDocumentOcr,
 } from "@/services/portal-sync";
 import type { DocumentRecord } from "@/lib/portal/types";
 import { usePortalContext } from "@/components/portal/PortalContext";
@@ -53,7 +55,11 @@ export function DocumentsWorkspace() {
   const [catFilter, setCatFilter] = useState("all");
   const [qaDrafts, setQaDrafts] = useState<Record<string, string>>({});
   const [qaAnswers, setQaAnswers] = useState<Record<string, string>>({});
+  const [qaSources, setQaSources] = useState<Record<string, string>>({});
   const [uploading, setUploading] = useState(false);
+  const [ocrBusyId, setOcrBusyId] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const [compareIds, setCompareIds] = useState<[string, string]>(["", ""]);
   const [compareResult, setCompareResult] = useState<string[] | null>(null);
 
@@ -85,27 +91,43 @@ export function DocumentsWorkspace() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fileName.trim() && !rawText.trim()) return;
+    setUploadError(null);
 
-    if (!demoMode && remoteSyncActive && selectedFile) {
+    if (!demoMode && remoteSyncActive) {
+      // Persist pasted-text documents to the real backend as a private UTF-8 `.txt` upload
+      // instead of silently keeping them local-only.
+      const uploadFile =
+        selectedFile ??
+        new File(
+          [rawText.trim() || fileName.trim()],
+          `${(fileName.trim() || "pasted-note").replace(/[^A-Za-z0-9._-]+/g, "_")}.txt`,
+          { type: "text/plain" },
+        );
       setUploading(true);
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
       const fd = new FormData();
-      fd.append("file", selectedFile);
+      fd.append("file", uploadFile);
       fd.append("visibility", visibility);
       fd.append("summary_language", summaryLang);
       if (family?.id) fd.append("family_id", family.id);
-      const res = await remoteExtractDocumentFile(fd);
+      const res = await remoteExtractDocumentFile(fd, controller.signal);
+      uploadAbortRef.current = null;
       setUploading(false);
       if (!res.ok || !res.data) {
-        showToast(res.error?.message || "Document upload failed.", "caution");
+        const msg = res.error?.message || "Document upload failed.";
+        if (res.error?.code !== "ABORTED") setUploadError(msg);
+        showToast(msg, "caution");
         return;
       }
       const docRow = (res.data.document ?? {}) as Record<string, unknown>;
       const srcRaw = String(res.data.source ?? "local-extraction");
+      const rawRefs = Array.isArray(res.data.pageReferences) ? res.data.pageReferences : [];
       const newDoc: DocumentRecord = {
         id: String(docRow.id ?? `doc_${Date.now()}`),
-        fileName: String(docRow.file_name ?? fileName),
-        fileType: String(docRow.mime_type ?? fileType),
-        fileSizeBytes: Number(docRow.size_bytes ?? fileSize),
+        fileName: String(docRow.file_name ?? uploadFile.name),
+        fileType: String(docRow.mime_type ?? uploadFile.type),
+        fileSizeBytes: Number(docRow.size_bytes ?? uploadFile.size),
         category: String(res.data.category ?? "general") as DocumentRecord["category"],
         visibility,
         extractedText: String(res.data.extractedTextPreview ?? ""),
@@ -122,8 +144,20 @@ export function DocumentsWorkspace() {
         questionsForPro: Array.isArray(res.data.questionsForProfessional)
           ? res.data.questionsForProfessional.map(String)
           : [],
+        pageReferences: rawRefs
+          .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"))
+          .map((r) => ({
+            page: Number(r.page ?? 1),
+            chars: typeof r.chars === "number" ? r.chars : undefined,
+            method: typeof r.method === "string" ? r.method : undefined,
+          })),
+        storageUploaded: Boolean(res.data.storageUploaded),
+        storageError:
+          typeof res.data.storageError === "string" ? res.data.storageError : null,
+        ocrJobId: typeof res.data.ocrJobId === "string" ? res.data.ocrJobId : null,
         sourceLabel:
           srcRaw === "sarvam-105b" ||
+          srcRaw === "sarvam-vision" ||
           srcRaw === "local-pdf-text" ||
           srcRaw === "windows-local-ocr" ||
           srcRaw === "ocr-required"
@@ -135,9 +169,11 @@ export function DocumentsWorkspace() {
       usePortalStore.setState((prev) => ({ documents: [newDoc, ...prev.documents] }));
       showToast(
         res.data.ocrRequired
-          ? "Saved metadata. Image/scanned PDF requires Sarvam Vision OCR."
-          : "Document extracted and saved privately.",
-        "success",
+          ? "Saved file metadata. Click Retry OCR to run Sarvam Vision again."
+          : res.data.storageUploaded
+            ? "Uploaded privately, extracted & summarized."
+            : "Extracted & saved metadata (private file storage upload failed).",
+        res.data.ocrRequired || !res.data.storageUploaded ? "info" : "success",
       );
       setSelectedFile(null);
       setFileName("");
@@ -158,6 +194,57 @@ export function DocumentsWorkspace() {
     setFileName("");
     setFileSize(0);
     setRawText("");
+  };
+
+  const handleDownload = async (doc: DocumentRecord) => {
+    const res = await remoteGetDocumentDownloadUrl(doc.id);
+    const url = res.ok ? res.data?.signedDownloadUrl : null;
+    if (!url) {
+      showToast(
+        res.ok && res.data?.note
+          ? res.data.note
+          : res.error?.message || "Private file download URL is unavailable.",
+        "caution",
+      );
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  const handleRetryOcr = async (doc: DocumentRecord) => {
+    setOcrBusyId(doc.id);
+    const res = await remoteRunDocumentOcr(doc.id);
+    setOcrBusyId(null);
+    if (!res.ok || !res.data) {
+      showToast(res.error?.message || "Sarvam Vision OCR retry failed.", "caution");
+      return;
+    }
+    if (res.data.status === "completed") {
+      usePortalStore.setState((prev) => ({
+        documents: prev.documents.map((d) =>
+          d.id === doc.id
+            ? {
+                ...d,
+                category: String(res.data?.category ?? d.category) as DocumentRecord["category"],
+                plainSummary: String(res.data?.summary ?? d.plainSummary),
+                detectedDates: Array.isArray(res.data?.detectedDates)
+                  ? res.data.detectedDates.map(String)
+                  : d.detectedDates,
+                detectedAmounts: Array.isArray(res.data?.detectedAmounts)
+                  ? res.data.detectedAmounts.map(String)
+                  : d.detectedAmounts,
+                importantClauses: Array.isArray(res.data?.importantClauses)
+                  ? res.data.importantClauses.map(String)
+                  : d.importantClauses,
+                sourceLabel: "sarvam-vision",
+              }
+            : d,
+        ),
+      }));
+      showToast("Sarvam Vision OCR completed.", "success");
+    } else {
+      showToast(`OCR status: ${String(res.data.status ?? "pending")}.`, "info");
+    }
   };
 
   const handleVoiceQuestion = (docId: string) => {
@@ -264,7 +351,7 @@ export function DocumentsWorkspace() {
         <div className="flex flex-wrap items-center gap-3">
           <label className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-full border border-[#D6A45F]/36 bg-[#081522]/75 px-4 text-xs text-[#F4D69A] hover:border-[#F4D69A]">
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{fileName ? fileName : "Choose PDF, image, or text file"}</span>
+            <span>{selectedFile ? selectedFile.name : "Choose PDF, image, or text file"}</span>
             <input
               type="file"
               accept=".txt,.md,.csv,.pdf,image/*"
@@ -320,21 +407,41 @@ export function DocumentsWorkspace() {
           className="portal-input text-xs"
         />
 
+        {uploadError && (
+          <p role="alert" className="text-xs font-medium text-[#F5B09A]">
+            {uploadError}
+          </p>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-[0.68rem] text-[#F3E7D4]/52">
-            Digital PDF &amp; text via pypdf; English images via offline Windows OCR (multilingual scans use Sarvam Vision OCR when enabled).
+            {demoMode
+              ? "Local demo extraction — no external upload occurs."
+              : "Private Supabase Storage under your RLS + Sarvam Vision OCR for scans/images + Sarvam 105B summary in your chosen language."}
           </p>
-          <button
-            type="submit"
-            disabled={uploading || (!fileName.trim() && !rawText.trim())}
-            className="landing-cta-gold min-h-10 px-5 text-xs disabled:opacity-40"
-          >
-            {uploading
-              ? "Extracting..."
-              : !demoMode && remoteSyncActive && selectedFile
-                ? "Upload & extract"
-                : "Scan & save locally"}
-          </button>
+          <div className="flex items-center gap-2">
+            {uploading && (
+              <button
+                type="button"
+                onClick={() => uploadAbortRef.current?.abort()}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-full border border-[#C87958]/45 px-4 text-xs text-[#F5B09A] hover:bg-[#C87958]/16"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                Cancel
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={uploading || (!fileName.trim() && !rawText.trim())}
+              className="landing-cta-gold min-h-10 px-5 text-xs disabled:opacity-40"
+            >
+              {uploading
+                ? "Uploading & extracting..."
+                : !demoMode && remoteSyncActive
+                  ? "Upload & extract"
+                  : "Scan & save locally"}
+            </button>
+          </div>
         </div>
       </form>
 
@@ -437,18 +544,45 @@ export function DocumentsWorkspace() {
                     {doc.fileName}
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => deleteDocument(doc.id)}
-                  aria-label={`Delete document "${doc.fileName}"`}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#C87958]/32 text-[#C87958]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {!demoMode && remoteSyncActive && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDownload(doc)}
+                      aria-label={`Download "${doc.fileName}"`}
+                      title="Open private signed download link"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#D6A45F]/32 text-[#F4D69A] hover:border-[#F4D69A]"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  {!demoMode && remoteSyncActive && doc.sourceLabel === "ocr-required" && (
+                    <button
+                      type="button"
+                      disabled={ocrBusyId === doc.id}
+                      onClick={() => void handleRetryOcr(doc)}
+                      aria-label={`Retry OCR for "${doc.fileName}"`}
+                      className="inline-flex h-8 items-center gap-1 rounded-full border border-[#F4D69A]/38 px-2.5 text-[0.66rem] text-[#F4D69A] hover:border-[#F4D69A] disabled:opacity-50"
+                    >
+                      <ScanSearch className="h-3 w-3" aria-hidden="true" />
+                      {ocrBusyId === doc.id ? "Running..." : "Retry OCR"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => deleteDocument(doc.id)}
+                    aria-label={`Delete document "${doc.fileName}"`}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#C87958]/32 text-[#C87958]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
               <p className="text-xs leading-relaxed text-[#F3E7D4]/80">{doc.plainSummary}</p>
 
-              {(doc.detectedDates.length > 0 || doc.detectedAmounts.length > 0) && (
+              {(doc.detectedDates.length > 0 ||
+                doc.detectedAmounts.length > 0 ||
+                (doc.pageReferences && doc.pageReferences.length > 0)) && (
                 <div className="flex flex-wrap gap-2 text-xs">
                   {doc.detectedDates.map((d) => (
                     <span key={d} className="rounded-full border border-[#D6A45F]/28 bg-[#10243A]/70 px-2.5 py-1 text-[#F4D69A]">
@@ -460,6 +594,25 @@ export function DocumentsWorkspace() {
                       Amount: {a}
                     </span>
                   ))}
+                  {doc.pageReferences?.slice(0, 4).map((p) => (
+                    <span
+                      key={`${doc.id}-p${p.page}`}
+                      className="rounded-full border border-[#D6A45F]/20 bg-[#081522]/60 px-2.5 py-1 text-[0.68rem] text-[#F3E7D4]/72"
+                    >
+                      Page {p.page} ({p.method ?? "extracted"})
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {doc.importantClauses && doc.importantClauses.length > 0 && (
+                <div className="rounded-xl border border-[#C87958]/24 bg-[#081522]/45 p-3 text-xs">
+                  <p className="font-medium text-[#F4D69A]">Detected deadlines &amp; clauses</p>
+                  <ul className="mt-1 list-disc space-y-1 pl-5 text-[#F3E7D4]/76">
+                    {doc.importantClauses.map((cl) => (
+                      <li key={cl}>{cl}</li>
+                    ))}
+                  </ul>
                 </div>
               )}
 
@@ -472,10 +625,14 @@ export function DocumentsWorkspace() {
                 </ul>
               </div>
 
-              {/* Local Document Q&A */}
+              {/* Document Q&A */}
               <div className="space-y-2 border-t border-[#D6A45F]/14 pt-3">
                 <p className="text-[0.7rem] font-medium text-[#F4D69A]">
-                  Ask a question about this document (local keyword preview)
+                  {demoMode
+                    ? "Ask a question about this document (local keyword preview)"
+                    : remoteSyncActive
+                      ? "Ask a question about this document (Sarvam 105B with local fallback)"
+                      : "Ask a question about this document (local keyword preview)"}
                 </p>
                 <form
                   onSubmit={(e) => {
@@ -483,16 +640,22 @@ export function DocumentsWorkspace() {
                     const q = (qaDrafts[doc.id] ?? "").trim();
                     if (!q) return;
                     if (!demoMode && remoteSyncActive) {
-                      void remoteAskDocument(doc.id, q).then((res) => {
+                      void remoteAskDocument(doc.id, q, summaryLang).then((res) => {
                         const ans =
                           res.ok && typeof res.data?.answer === "string"
                             ? res.data.answer
                             : answerDocumentQuestion(q, doc);
+                        const src =
+                          res.ok && typeof res.data?.source === "string"
+                            ? res.data.source
+                            : "local-extraction";
                         setQaAnswers((prev) => ({ ...prev, [doc.id]: ans }));
+                        setQaSources((prev) => ({ ...prev, [doc.id]: src }));
                       });
                       return;
                     }
                     setQaAnswers((prev) => ({ ...prev, [doc.id]: answerDocumentQuestion(q, doc) }));
+                    setQaSources((prev) => ({ ...prev, [doc.id]: "local-extraction" }));
                   }}
                   className="flex gap-2"
                 >
@@ -518,9 +681,14 @@ export function DocumentsWorkspace() {
                   </button>
                 </form>
                 {qaAnswers[doc.id] && (
-                  <p className="rounded-xl border border-[#D6A45F]/20 bg-[#10243A]/60 px-3.5 py-2.5 text-xs leading-relaxed text-[#F3E7D4]">
-                    {qaAnswers[doc.id]}
-                  </p>
+                  <div className="rounded-xl border border-[#D6A45F]/20 bg-[#10243A]/60 px-3.5 py-2.5 text-xs leading-relaxed text-[#F3E7D4]">
+                    <p>{qaAnswers[doc.id]}</p>
+                    {qaSources[doc.id] && (
+                      <p className="mt-1 text-[0.65rem] text-[#F4D69A]/72">
+                        Source: {qaSources[doc.id]}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             </article>

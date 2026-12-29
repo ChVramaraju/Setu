@@ -347,22 +347,26 @@ export function FamilyWorkspace() {
         </div>
 
         <div className="flex flex-wrap gap-2.5">
-          <button
-            type="button"
-            onClick={() => setShowAddMember((v) => !v)}
-            className="landing-cta-outline min-h-10 px-4 text-xs"
-          >
-            <UserPlus className="h-4 w-4 text-[#F4D69A]" aria-hidden="true" />
-            <span>Add member</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowInviteForm((v) => !v)}
-            className="landing-cta-gold min-h-10 px-4 text-xs"
-          >
-            <Link2 className="h-4 w-4" aria-hidden="true" />
-            <span>Invite by link</span>
-          </button>
+          {(demoMode || !family || isCurrentUserAdmin) && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowAddMember((v) => !v)}
+                className="landing-cta-outline min-h-10 px-4 text-xs"
+              >
+                <UserPlus className="h-4 w-4 text-[#F4D69A]" aria-hidden="true" />
+                <span>Add member</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowInviteForm((v) => !v)}
+                className="landing-cta-gold min-h-10 px-4 text-xs"
+              >
+                <Link2 className="h-4 w-4" aria-hidden="true" />
+                <span>Invite by link</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -686,7 +690,7 @@ export function FamilyWorkspace() {
                     </p>
                   </div>
                 </div>
-                {!selectedMember.isCurrentUser && (
+                {!selectedMember.isCurrentUser && isCurrentUserAdmin && (
                   <button
                     type="button"
                     onClick={() => removeMember(selectedMember.id)}
@@ -697,6 +701,13 @@ export function FamilyWorkspace() {
                   </button>
                 )}
               </div>
+
+              {!demoMode && !isCurrentUserAdmin && !selectedMember.isCurrentUser && (
+                <p className="rounded-xl border border-[#D6A45F]/20 bg-[#081522]/45 px-3 py-2 text-[0.7rem] text-[#F4D69A]/82">
+                  View-only profile — only a family admin can edit roles or permissions for other
+                  members.
+                </p>
+              )}
 
               {selectedMember.bio && (
                 <p className="rounded-xl border border-[#D6A45F]/14 bg-[#081522]/45 px-3 py-2 text-xs leading-relaxed text-[#F3E7D4]/76">
@@ -709,13 +720,14 @@ export function FamilyWorkspace() {
                 <select
                   id="member-contact-pref"
                   name="memberContactPref"
+                  disabled={!demoMode && !isCurrentUserAdmin && !selectedMember.isCurrentUser}
                   value={selectedMember.contactPreference ?? "voice-note"}
                   onChange={(e) =>
                     updateMember(selectedMember.id, {
                       contactPreference: e.target.value as "voice-note" | "phone-call" | "text" | "in-person",
                     })
                   }
-                  className="portal-input mt-1 py-1.5 text-xs"
+                  className="portal-input mt-1 py-1.5 text-xs disabled:opacity-55"
                 >
                   <option value="voice-note" className="bg-[#081522]">Voice notes</option>
                   <option value="phone-call" className="bg-[#081522]">Phone call</option>
@@ -750,11 +762,12 @@ export function FamilyWorkspace() {
                   <select
                     id="member-role-select"
                     name="memberRole"
+                    disabled={!demoMode && !isCurrentUserAdmin}
                     value={selectedMember.role}
                     onChange={(e) =>
                       updateMember(selectedMember.id, { role: e.target.value as FamilyRole })
                     }
-                    className="portal-input mt-1 py-1.5 text-xs"
+                    className="portal-input mt-1 py-1.5 text-xs disabled:opacity-55"
                   >
                     {ROLES.map((r) => (
                       <option key={r.value} value={r.value} className="bg-[#081522]">
@@ -768,13 +781,14 @@ export function FamilyWorkspace() {
                   <select
                     id="member-lang-select"
                     name="memberLanguage"
+                    disabled={!demoMode && !isCurrentUserAdmin && !selectedMember.isCurrentUser}
                     value={selectedMember.preferredLanguage}
                     onChange={(e) =>
                       updateMember(selectedMember.id, {
                         preferredLanguage: e.target.value as SupportedLocale,
                       })
                     }
-                    className="portal-input mt-1 py-1.5 text-xs"
+                    className="portal-input mt-1 py-1.5 text-xs disabled:opacity-55"
                   >
                     {SETU_LOCALES.map((loc) => (
                       <option key={loc.code} value={loc.code} className="bg-[#081522]">
@@ -792,11 +806,16 @@ export function FamilyWorkspace() {
                   { key: "shareSafetyAlerts", label: "Trusted contact for Scam Shield shares" },
                 ].map((toggle) => {
                   const k = toggle.key as "shareMemories" | "shareBriefings" | "shareSafetyAlerts";
+                  const canEdit = demoMode || isCurrentUserAdmin;
                   return (
-                    <label key={k} className="flex items-center justify-between gap-3 cursor-pointer">
+                    <label
+                      key={k}
+                      className={`flex items-center justify-between gap-3 ${canEdit ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+                    >
                       <span className="text-[#F3E7D4]/80">{toggle.label}</span>
                       <input
                         type="checkbox"
+                        disabled={!canEdit}
                         checked={selectedMember[k]}
                         onChange={(e) => updateMember(selectedMember.id, { [k]: e.target.checked })}
                         className="h-4 w-4 accent-[#D6A45F]"

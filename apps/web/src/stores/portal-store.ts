@@ -33,7 +33,9 @@ import {
   remoteResendInvitation,
   remoteRevokeInvitation,
   remoteToggleMemoryFavorite,
+  remoteUpdateCommitment,
   remoteUpdateCommitmentStatus,
+  remoteUpdateMemory,
   remoteUpdateProfile,
   STORY_STEP_LABELS,
 } from "@/services/portal-sync";
@@ -553,6 +555,10 @@ export interface PortalStoreState extends PortalSnapshot {
     visibility: "family" | "private";
     tags: string[];
   }) => void;
+  updateMemory: (
+    memoryId: string,
+    patch: Partial<Pick<MemoryEntry, "title" | "translatedText" | "visibility" | "tags">>,
+  ) => void;
   toggleMemoryFavorite: (memoryId: string) => void;
   deleteMemory: (memoryId: string) => void;
 
@@ -1212,19 +1218,47 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
   },
 
   updateCommitment: (commitmentId, patch) => {
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.map((c) =>
         c.id === commitmentId ? { ...c, ...patch } : c,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      const fields: {
+        title?: string;
+        requestedBy?: string;
+        dueLabel?: string;
+        category?: CommitmentItem["category"];
+      } = {};
+      if (patch.title !== undefined) fields.title = patch.title;
+      if (patch.dueLabel !== undefined) fields.dueLabel = patch.dueLabel;
+      if (patch.category !== undefined) fields.category = patch.category;
+      if (Object.keys(fields).length > 0) {
+        void remoteUpdateCommitment(famId, commitmentId, fields).then((res) =>
+          handleRemoteResult(set, res),
+        );
+      }
+      if (patch.status !== undefined) {
+        void remoteUpdateCommitmentStatus(famId, commitmentId, patch.status).then((res) =>
+          handleRemoteResult(set, res),
+        );
+      }
+    }
   },
 
   cancelCommitment: (commitmentId) => {
+    const famId = get().family?.id;
     commit(set, get, {
       commitments: get().commitments.map((c) =>
         c.id === commitmentId ? { ...c, status: "cancelled" as const } : c,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteUpdateCommitmentStatus(famId, commitmentId, "cancelled").then((res) =>
+        handleRemoteResult(set, res),
+      );
+    }
   },
 
   toggleCommitmentStatus: (commitmentId) => {
@@ -1403,6 +1437,18 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
           });
         });
       });
+    }
+  },
+
+  updateMemory: (memoryId, patch) => {
+    const famId = get().family?.id;
+    commit(set, get, {
+      memories: get().memories.map((m) => (m.id === memoryId ? { ...m, ...patch } : m)),
+    });
+    if (get().remoteSyncActive && famId) {
+      void remoteUpdateMemory(famId, memoryId, patch).then((res) =>
+        handleRemoteResult(set, res),
+      );
     }
   },
 
@@ -1687,6 +1733,7 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
   },
 
   shareScamCheck: (checkId, memberName) => {
+    const synced = get().remoteSyncActive && get().mode !== "demo";
     commit(set, get, {
       scamChecks: get().scamChecks.map((sc) =>
         sc.id === checkId ? { ...sc, sharedWithMemberName: memberName } : sc,
@@ -1694,8 +1741,12 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       notifications: [
         {
           id: uid("ntf"),
-          title: `Marked scam check to share with ${memberName}`,
-          detail: "Recorded locally. Live encrypted push delivery activates when backend APIs are connected.",
+          title: synced
+            ? `Shared safety warning with ${memberName}`
+            : `Marked scam check to share with ${memberName}`,
+          detail: synced
+            ? "Minimized summary shared privately inside your family circle (no OTPs or raw numbers)."
+            : "Recorded locally in this browser workspace.",
           href: "/app/safety",
           read: false,
           createdAt: nowIso(),
