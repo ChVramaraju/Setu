@@ -28,7 +28,10 @@
 - [ ] Release notes and owner contacts prepared.
 
 ## Promotion
-- [ ] Develop integration approved.
-- [ ] Release PR reviewed.
-- [ ] Main updated through approved PR.
+- [ ] All workstream PRs (including stacked dependencies such as PR #24 → PR #20) integrated into `develop` without overwriting or duplicating work.
+- [ ] No direct commits, pushes, or feature-branch merges made to `main`.
+- [ ] Full integrated application verified on `develop` (real DB connectivity, auth, APIs, AI integrations, frontend wiring, security/RLS, and automated tests).
+- [ ] Exactly one final release PR opened: `develop` → `main`.
+- [ ] Complete verification report attached to the final release PR.
+- [ ] Explicit project owner approval received before merging `develop` → `main`.
 - [ ] Deployment smoke test passed.
