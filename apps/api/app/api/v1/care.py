@@ -448,9 +448,9 @@ async def deliver_reminder_in_app(
         user,
         "notifications",
         sql=(
-            "INSERT INTO public.notifications (user_id, family_id, title, detail, href) "
-            "VALUES ($1::uuid, $2::uuid, $3, $4, '/app/care') "
-            "RETURNING id, title, detail, href, created_at"
+            "INSERT INTO public.notifications (user_id, family_id, category, title, detail, href) "
+            "VALUES ($1::uuid, $2::uuid, 'reminders', $3, $4, '/app/care') "
+            "RETURNING id, category, title, detail, href, created_at"
         ),
         sql_params=(
             user.user_id,
@@ -464,6 +464,7 @@ async def deliver_reminder_in_app(
         rest_body={
             "user_id": user.user_id,
             "family_id": fid,
+            "category": "reminders",
             "title": f"Reminder: {rem.get('title', 'Family reminder')}",
             "detail": (
                 f"Schedule: {rem.get('schedule_label', 'Once')} · "
@@ -471,7 +472,7 @@ async def deliver_reminder_in_app(
             ),
             "href": "/app/care",
         },
-        rest_select="id,title,detail,href,created_at",
+        rest_select="id,category,title,detail,href,created_at",
     )
     return {"delivered": True, "channel": "in-app", "notification": notif}
 

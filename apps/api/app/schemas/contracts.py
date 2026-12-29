@@ -341,10 +341,12 @@ class ShareSafetyAnalysisRequest(CamelModel):
 class DocumentExtractLocalRequest(CamelModel):
     file_name: str = Field(min_length=1, max_length=255, alias="fileName")
     text: str = Field(min_length=1, max_length=32_000)
+    summary_language: SupportedLocale = Field(default="en-IN", alias="summaryLanguage")
 
 
 class DocumentQuestionRequest(CamelModel):
     question: str = Field(min_length=1, max_length=1000)
+    language: SupportedLocale = "en-IN"
 
 
 class DocumentCompareRequest(CamelModel):

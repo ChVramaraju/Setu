@@ -230,6 +230,61 @@ class SarvamProvider:
         shared = _get_shared_client(self._base_url, self._timeout)
         return await _send(shared)
 
+    async def _get(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        url = f"{self._base_url}{path}"
+        started = time.perf_counter()
+
+        async def _send(client: httpx.AsyncClient) -> tuple[dict[str, Any], int]:
+            for attempt in range(self._max_retries + 1):
+                try:
+                    resp = await client.get(url, headers=self._headers(), params=params)
+                except httpx.TimeoutException as exc:
+                    if attempt < self._max_retries:
+                        await asyncio.sleep(self._retry_delay(attempt))
+                        continue
+                    raise ApiAppError(
+                        code="PROVIDER_TIMEOUT",
+                        message="Sarvam API timed out.",
+                        status_code=504,
+                        retryable=True,
+                    ) from exc
+                except httpx.RequestError as exc:
+                    if attempt < self._max_retries:
+                        await asyncio.sleep(self._retry_delay(attempt))
+                        continue
+                    raise ApiAppError(
+                        code="PROVIDER_UNREACHABLE",
+                        message="Unable to reach Sarvam API.",
+                        status_code=502,
+                        retryable=True,
+                    ) from exc
+                if resp.status_code in (429, 502, 503, 504) and attempt < self._max_retries:
+                    await asyncio.sleep(self._retry_delay(attempt, resp))
+                    continue
+                if resp.status_code >= 400:
+                    raise ApiAppError(
+                        code=f"SARVAM_HTTP_{resp.status_code}",
+                        message=f"Sarvam API returned HTTP {resp.status_code}.",
+                        status_code=502,
+                        retryable=resp.status_code == 429 or resp.status_code >= 500,
+                    )
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                return dict(resp.json()), elapsed_ms
+            raise ApiAppError(code="PROVIDER_ERROR", message="Sarvam call failed.", status_code=502)
+
+        if self._transport is not None:
+            async with httpx.AsyncClient(
+                timeout=self._timeout, transport=self._transport
+            ) as mock_client:
+                return await _send(mock_client)
+        shared = _get_shared_client(self._base_url, self._timeout)
+        return await _send(shared)
+
     async def transcribe(
         self,
         audio_bytes: bytes,
@@ -613,4 +668,94 @@ class SarvamProvider:
             "provider": "sarvam-vision",
             "requestId": payload.get("request_id"),
             "latencyMs": latency_ms,
+        }
+
+    async def get_document_parse_status(self, job_id: str) -> dict[str, Any]:
+        """GET /doc-ai/v1/job/{job_id}/status."""
+        payload, latency_ms = await self._get(f"/doc-ai/v1/job/{job_id}/status")
+        return {
+            "jobId": payload.get("job_id") or job_id,
+            "status": str(payload.get("status") or payload.get("job_state") or "unknown").lower(),
+            "usage": payload.get("usage") or {},
+            "documents": payload.get("documents") or [],
+            "latencyMs": latency_ms,
+        }
+
+    async def get_document_parse_results(self, job_id: str) -> dict[str, Any]:
+        """GET /doc-ai/v1/job/{job_id}/results."""
+        payload, latency_ms = await self._get(f"/doc-ai/v1/job/{job_id}/results")
+        payload["_latencyMs"] = latency_ms
+        return payload
+
+    async def get_document_download_url(self, job_id: str) -> dict[str, Any]:
+        """GET /doc-ai/v1/job/{job_id}/download-url."""
+        payload, latency_ms = await self._get(f"/doc-ai/v1/job/{job_id}/download-url")
+        return {
+            "jobId": job_id,
+            "url": payload.get("url"),
+            "method": payload.get("method", "GET"),
+            "latencyMs": latency_ms,
+        }
+
+    async def parse_document_with_vision(
+        self,
+        file_bytes: bytes,
+        *,
+        filename: str,
+        mime_type: str,
+        language_code: str = "en-IN",
+        output_format: Literal["md", "html", "json", "markdown"] = "md",
+        max_wait_seconds: float = 24.0,
+        poll_interval_seconds: float = 1.5,
+    ) -> dict[str, Any]:
+        """Submit Sarvam Vision parse job and poll until completed or timeout."""
+        started = time.perf_counter()
+        job = await self.start_document_parse_job(
+            file_bytes,
+            filename=filename,
+            mime_type=mime_type,
+            language_code=language_code,
+            output_format=output_format,
+        )
+        job_id = str(job.get("jobId") or "")
+        if not job_id:
+            return {
+                "jobId": None,
+                "status": "failed",
+                "provider": "sarvam-vision",
+                "results": None,
+                "latencyMs": int((time.perf_counter() - started) * 1000),
+            }
+        deadline = time.monotonic() + max_wait_seconds
+        terminal_ok = {"completed", "partially_completed", "partiallycompleted"}
+        terminal_err = {"failed", "rejected", "error"}
+        last_status = str(job.get("status") or "pending").lower()
+        while time.monotonic() < deadline:
+            st = await self.get_document_parse_status(job_id)
+            last_status = str(st.get("status") or "pending").lower()
+            if last_status in terminal_ok:
+                results = await self.get_document_parse_results(job_id)
+                return {
+                    "jobId": job_id,
+                    "status": last_status,
+                    "provider": "sarvam-vision",
+                    "results": results,
+                    "usage": st.get("usage") or {},
+                    "latencyMs": int((time.perf_counter() - started) * 1000),
+                }
+            if last_status in terminal_err:
+                return {
+                    "jobId": job_id,
+                    "status": last_status,
+                    "provider": "sarvam-vision",
+                    "results": None,
+                    "latencyMs": int((time.perf_counter() - started) * 1000),
+                }
+            await asyncio.sleep(poll_interval_seconds)
+        return {
+            "jobId": job_id,
+            "status": last_status or "pending",
+            "provider": "sarvam-vision",
+            "results": None,
+            "latencyMs": int((time.perf_counter() - started) * 1000),
         }
