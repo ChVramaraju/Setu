@@ -29,7 +29,6 @@ def test_readiness_endpoint_reflects_configuration() -> None:
     with patch(
         "app.main.get_settings",
         return_value=Settings(
-            _env_file=None,
             supabase_url="",
             supabase_anon_key="",
             database_url="",
