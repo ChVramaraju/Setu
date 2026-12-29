@@ -5,7 +5,6 @@ Setu is structured as a modular monorepo with strict trust boundaries between th
 ## End-to-End Topology
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522', 'clusterBkg': '#081522', 'clusterBorder': '#D6A45F'}}}%%
 flowchart TB
     Browser["Browser Client<br/>HTTPS + HttpOnly Cookies"] --> Vercel
 
