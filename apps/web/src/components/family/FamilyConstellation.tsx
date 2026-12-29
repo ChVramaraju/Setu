@@ -2,10 +2,12 @@
 
 import Image from "next/image";
 import { useId, useMemo, useRef, useState } from "react";
-import { Maximize2, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { Activity, BookHeart, Link2, Maximize2, Minus, Plus, RotateCcw, Users, X } from "lucide-react";
 import { SetuEmblemMark } from "@/components/intro/SetuEmblemMark";
 import { getLocaleOption } from "@/lib/portal/languages";
 import type { FamilyMember } from "@/lib/portal/types";
+
+export type FamilyStatSection = "connected" | "memories" | "invitations" | "updates";
 
 interface FamilyConstellationProps {
   members: FamilyMember[];
@@ -13,7 +15,9 @@ interface FamilyConstellationProps {
   sharedMemoriesCount: number;
   pendingInvitesCount: number;
   recentActivityCount: number;
+  activeStat?: FamilyStatSection | null;
   onSelectMember: (id: string) => void;
+  onSelectStat?: (stat: FamilyStatSection) => void;
 }
 
 interface PlacedNode {
@@ -354,7 +358,9 @@ export function FamilyConstellation({
   sharedMemoriesCount,
   pendingInvitesCount,
   recentActivityCount,
+  activeStat = null,
   onSelectMember,
+  onSelectStat,
 }: FamilyConstellationProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -387,23 +393,64 @@ export function FamilyConstellation({
           "radial-gradient(ellipse 84% 78% at 50% 44%, #11263d 0%, #081522 68%, #050d17 100%)",
       }}
     >
-      {/* Live Network Indicators + Expand Control */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 text-[0.68rem]">
-          <span className="rounded-full border border-[#D6A45F]/32 bg-[#081522]/75 px-2.5 py-1 text-[#F4D69A]">
-            {members.length} connected
-          </span>
-          <span className="rounded-full border border-[#D6A45F]/24 bg-[#081522]/75 px-2.5 py-1 text-[#F3E7D4]/85">
-            {sharedMemoriesCount} memories
-          </span>
-          {pendingInvitesCount > 0 && (
-            <span className="rounded-full border border-[#C87958]/42 bg-[#C87958]/16 px-2.5 py-1 text-[#F4D69A]">
-              {pendingInvitesCount} pending invite{pendingInvitesCount === 1 ? "" : "s"}
-            </span>
-          )}
-          <span className="hidden rounded-full border border-[#D6A45F]/22 bg-[#081522]/75 px-2.5 py-1 text-[#F3E7D4]/80 sm:inline-flex">
-            {recentActivityCount} updates
-          </span>
+      {/* Interactive Network Statistics + Expand Control */}
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+        <div
+          className="flex flex-wrap items-center gap-2 text-[0.68rem]"
+          role="group"
+          aria-label="Family Circle statistics"
+        >
+          {[
+            {
+              key: "connected" as const,
+              label: `${members.length} connected`,
+              aria: `Show ${members.length} connected family member${members.length === 1 ? "" : "s"}`,
+              Icon: Users,
+              accent: false,
+            },
+            {
+              key: "memories" as const,
+              label: `${sharedMemoriesCount} memories`,
+              aria: `Show ${sharedMemoriesCount} shared famil${sharedMemoriesCount === 1 ? "y memory" : "y memories"}`,
+              Icon: BookHeart,
+              accent: false,
+            },
+            {
+              key: "invitations" as const,
+              label: `${pendingInvitesCount} pending invite${pendingInvitesCount === 1 ? "" : "s"}`,
+              aria: `Show ${pendingInvitesCount} pending invitation${pendingInvitesCount === 1 ? "" : "s"}`,
+              Icon: Link2,
+              accent: pendingInvitesCount > 0,
+            },
+            {
+              key: "updates" as const,
+              label: `${recentActivityCount} updates`,
+              aria: `Show ${recentActivityCount} recent family update${recentActivityCount === 1 ? "" : "s"}`,
+              Icon: Activity,
+              accent: false,
+            },
+          ].map(({ key, label, aria, Icon, accent }) => {
+            const isActive = activeStat === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-label={aria}
+                aria-pressed={isActive}
+                onClick={() => onSelectStat?.(key)}
+                className={`inline-flex min-h-8 items-center gap-1.5 rounded-full border px-3 py-1 font-medium transition duration-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F4D69A] active:scale-[0.97] ${
+                  isActive
+                    ? "border-[#F4D69A] bg-[#D6A45F]/24 text-[#FFF6DB] shadow-[0_0_16px_rgb(244_214_154_/_20%)]"
+                    : accent
+                      ? "border-[#C87958]/50 bg-[#C87958]/16 text-[#F4D69A] hover:border-[#F4D69A] hover:bg-[#C87958]/24"
+                      : "border-[#D6A45F]/28 bg-[#081522]/78 text-[#F3E7D4]/88 hover:border-[#F4D69A]/70 hover:bg-[#10243A]/85 hover:text-[#FFF6DB]"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
         </div>
 
         {members.length > 0 && (

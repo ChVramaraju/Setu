@@ -250,12 +250,28 @@ async function proxyToFastApi(
     if (ct) resHeaders.set("Content-Type", ct);
     const reqId = upstream.headers.get("x-request-id");
     if (reqId) resHeaders.set("X-Request-ID", reqId);
+    for (const h of ["x-setu-provider", "x-setu-speaker", "x-setu-language"]) {
+      const val = upstream.headers.get(h);
+      if (val) resHeaders.set(h, val);
+    }
     resHeaders.set("Cache-Control", "no-store");
 
-    const response = new NextResponse(await upstream.arrayBuffer(), {
-      status: upstream.status,
-      headers: resHeaders,
-    });
+    const isStreaming =
+      Boolean(ct && (ct.includes("text/event-stream") || ct.includes("audio/mpeg"))) &&
+      Boolean(upstream.body);
+    if (isStreaming) {
+      resHeaders.set("X-Accel-Buffering", "no");
+    }
+
+    const response = isStreaming
+      ? new NextResponse(upstream.body, {
+          status: upstream.status,
+          headers: resHeaders,
+        })
+      : new NextResponse(await upstream.arrayBuffer(), {
+          status: upstream.status,
+          headers: resHeaders,
+        });
     if (refreshed) {
       setSessionCookies(response, refreshed);
     } else if (upstream.status === 401 && !isPublic) {

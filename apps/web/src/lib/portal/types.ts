@@ -58,6 +58,23 @@ export interface FamilyInvitation {
   relationship: RelationshipType;
   role: FamilyRole;
   status: "pending" | "accepted" | "rejected" | "cancelled" | "revoked" | "expired";
+  emailSent?: boolean;
+  emailDeliveryStatus?: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface ReceivedInvitation {
+  id: string;
+  familyId: string;
+  familyName: string;
+  familySymbol: FamilySpace["symbol"];
+  inviterName: string;
+  recipientName: string;
+  recipientEmail: string;
+  relationship: RelationshipType;
+  role: FamilyRole;
+  status: "pending";
   createdAt: string;
   expiresAt: string;
 }
@@ -280,6 +297,7 @@ export interface PortalSnapshot {
   family: FamilySpace | null;
   members: FamilyMember[];
   invitations: FamilyInvitation[];
+  receivedInvitations?: ReceivedInvitation[];
   messages: FamilyMessage[];
   commitments: CommitmentItem[];
   events: FamilyEvent[];

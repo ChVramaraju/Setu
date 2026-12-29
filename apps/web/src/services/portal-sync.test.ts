@@ -216,4 +216,76 @@ describe("portal-sync real BFF hydration & honest error handling", () => {
       updatedAt: "2026-12-28T15:53:39Z",
     });
   });
+
+  it("hydrates receivedInvitations even when user has no active family and tolerates 404 before migration 000010", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url === "/api/v1/me/invitations") {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({
+              items: [
+                {
+                  id: "inv-b",
+                  family_id: "fam-a",
+                  family_name: "The Raju Family",
+                  family_symbol: "bridge",
+                  inviter_name: "Vramaraju",
+                  recipient_name: "Pujitha",
+                  recipient_email: "puji@example.invalid",
+                  relationship_label: "Sister",
+                  role: "adult",
+                  status: "pending",
+                  created_at: "2026-12-28T10:00:00Z",
+                  expires_at: "2027-01-04T10:00:00Z",
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ items: [] }),
+        };
+      }),
+    );
+
+    const res = await fetchProductionPortalSnapshot("u-b");
+    expect(res.ok).toBe(true);
+    expect(res.snapshot?.family).toBeNull();
+    expect(res.snapshot?.receivedInvitations?.[0]).toMatchObject({
+      id: "inv-b",
+      familyName: "The Raju Family",
+      inviterName: "Vramaraju",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url === "/api/v1/me/invitations") {
+          return {
+            ok: false,
+            status: 404,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({ code: "NOT_FOUND", message: "Missing RPC" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ items: [] }),
+        };
+      }),
+    );
+
+    const fallbackRes = await fetchProductionPortalSnapshot("u-b");
+    expect(fallbackRes.ok).toBe(true);
+    expect(fallbackRes.snapshot?.receivedInvitations).toEqual([]);
+  });
 });

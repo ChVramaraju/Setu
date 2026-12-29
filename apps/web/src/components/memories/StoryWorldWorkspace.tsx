@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import type { SupportedLocale } from "@setu/shared-types";
 import { getLocaleOption, SETU_LOCALES } from "@/lib/portal/languages";
+import { pickBestFemaleSpeechVoice } from "@/lib/assistant/voice-session";
 import type { StoryProject } from "@/lib/portal/types";
 import {
   mapStory,
@@ -228,11 +229,15 @@ export function StoryWorldWorkspace() {
     const sc = activeStory.scenes[sceneIndex];
     if (!sc || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
+    const targetLang = captionLang === "original" ? activeStory.originalLanguage : "en-IN";
     const utter = new SpeechSynthesisUtterance(
       captionLang === "original" && sceneIndex === 0 ? activeStory.originalTranscript : sc.caption,
     );
-    utter.lang = captionLang === "original" ? activeStory.originalLanguage : "en-IN";
+    utter.lang = targetLang;
+    const femaleVoice = pickBestFemaleSpeechVoice(targetLang);
+    if (femaleVoice) utter.voice = femaleVoice;
     utter.rate = 0.94;
+    utter.pitch = femaleVoice ? 1.0 : 1.08;
     window.speechSynthesis.speak(utter);
     return () => window.speechSynthesis.cancel();
   }, [activeStory, sceneIndex, narrateSpeech, captionLang, demoMode, remoteSyncActive]);

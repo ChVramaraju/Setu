@@ -65,7 +65,10 @@ export async function POST(request: Request) {
 
   // Keep untrusted family/workspace data inside a user-role <untrusted_context> envelope.
   const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
-    { role: "system", content: `${SYSTEM_BOUNDARY}\nPreferred response language tag: ${language}.` },
+    {
+      role: "system",
+      content: `${SYSTEM_BOUNDARY}\nLANGUAGE RULE: Reply strictly in the user's latest language (BCP-47 target '${language}') using its native script (Telugu, Devanagari, Tamil, Kannada, Malayalam, Bengali, Gujarati, Gurmukhi, or English). Never transliterate or switch into English unless asked.`,
+    },
   ];
   if (familyContextSummary) {
     messages.push({

@@ -9,6 +9,7 @@ import {
 import { createRajuDemoSnapshot } from "@/lib/portal/demo-data";
 import {
   mapStory,
+  remoteAcceptMyInvitation,
   remoteAnalyzeSafety,
   remoteApproveStoryboard,
   remoteCreateCommitment,
@@ -19,6 +20,7 @@ import {
   remoteCreateMessage,
   remoteCreateStory,
   remoteCreateTrustedContact,
+  remoteDeclineMyInvitation,
   remoteDeleteCommitment,
   remoteDeleteDocument,
   remoteDeleteEvent,
@@ -28,6 +30,7 @@ import {
   remoteDeleteTrustedContact,
   remoteMarkAllNotificationsRead,
   remoteMarkNotificationRead,
+  remoteResendInvitation,
   remoteRevokeInvitation,
   remoteToggleMemoryFavorite,
   remoteUpdateCommitmentStatus,
@@ -105,6 +108,7 @@ export function createEmptySnapshot(): PortalSnapshot {
     family: null,
     members: [],
     invitations: [],
+    receivedInvitations: [],
     messages: [],
     commitments: [],
     events: [],
@@ -478,8 +482,20 @@ export interface PortalStoreState extends PortalSnapshot {
     role: FamilyRole;
     expiresInDays?: number;
   }) => FamilyInvitation;
+  createInvitationRemote: (input: {
+    recipientName: string;
+    recipientEmail: string;
+    relationship: RelationshipType;
+    role: FamilyRole;
+    expiresInDays?: number;
+  }) => Promise<{ ok: boolean; invitation?: FamilyInvitation; error?: string; code?: string }>;
   revokeInvitation: (invitationId: string) => void;
   resendInvitation: (invitationId: string) => void;
+  resendInvitationRemote: (
+    invitationId: string,
+  ) => Promise<{ ok: boolean; invitation?: FamilyInvitation; error?: string }>;
+  acceptReceivedInvitation: (invitationId: string) => Promise<{ ok: boolean; error?: string }>;
+  declineReceivedInvitation: (invitationId: string) => Promise<{ ok: boolean; error?: string }>;
   respondToInvitation: (invitationId: string, status: "accepted" | "rejected" | "cancelled") => void;
   acceptInvitationByToken: (token: string, accepterName: string) => { ok: boolean; reason?: string };
 
@@ -606,6 +622,7 @@ function extractSnapshot(s: PortalStoreState): PortalSnapshot {
     family: s.family,
     members: s.members,
     invitations: s.invitations,
+    receivedInvitations: s.receivedInvitations ?? [],
     messages: s.messages,
     commitments: s.commitments,
     events: s.events,
@@ -823,10 +840,12 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
       familyId,
       token: uid("tok") + Math.random().toString(36).slice(2, 10),
       recipientName: recipientName.trim(),
-      recipientEmail: recipientEmail.trim(),
+      recipientEmail: recipientEmail.trim().toLowerCase(),
       relationship,
       role,
       status: "pending",
+      emailSent: false,
+      emailDeliveryStatus: "email_provider_not_configured",
       createdAt,
       expiresAt: new Date(Date.now() + expiresInDays * 86_400_000).toISOString(),
     };
@@ -850,21 +869,108 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
         role: inv.role,
         expiresInDays,
       }).then((res) => {
-        handleRemoteResult(set, res, () => {
-          const serverId = typeof res.data?.id === "string" ? res.data.id : null;
-          const serverToken = typeof res.data?.inviteToken === "string" ? res.data.inviteToken : null;
-          if (!serverId) return;
+        if (!res.ok) {
           set({
-            invitations: get().invitations.map((item) =>
-              item.id === inv.id
-                ? { ...item, id: serverId, token: serverToken ?? item.token }
-                : item,
-            ),
+            invitations: get().invitations.filter((item) => item.id !== inv.id),
+            remoteSyncError: res.error?.message || "Could not create invitation.",
           });
+          return;
+        }
+        set({ remoteSyncError: null });
+        const serverId = typeof res.data?.id === "string" ? res.data.id : null;
+        const serverToken =
+          typeof res.data?.inviteToken === "string" ? res.data.inviteToken : null;
+        const serverExp =
+          typeof res.data?.expires_at === "string" ? res.data.expires_at : inv.expiresAt;
+        const emailSent =
+          typeof res.data?.emailSent === "boolean" ? res.data.emailSent : false;
+        const emailDeliveryStatus =
+          typeof res.data?.emailDeliveryStatus === "string"
+            ? res.data.emailDeliveryStatus
+            : "email_provider_not_configured";
+        if (!serverId) return;
+        set({
+          invitations: get().invitations.map((item) =>
+            item.id === inv.id
+              ? {
+                  ...item,
+                  id: serverId,
+                  token: serverToken ?? item.token,
+                  expiresAt: serverExp,
+                  emailSent,
+                  emailDeliveryStatus,
+                }
+              : item,
+          ),
         });
       });
     }
     return inv;
+  },
+
+  createInvitationRemote: async ({
+    recipientName,
+    recipientEmail,
+    relationship,
+    role,
+    expiresInDays = 7,
+  }) => {
+    const state = get();
+    const fam = state.family;
+    if (!state.remoteSyncActive || state.mode === "demo" || !fam) {
+      const localInv = state.createInvitation({
+        recipientName,
+        recipientEmail,
+        relationship,
+        role,
+        expiresInDays,
+      });
+      return { ok: true, invitation: localInv };
+    }
+    const cleanEmail = recipientEmail.trim().toLowerCase();
+    const res = await remoteCreateInvitation(fam.id, {
+      recipientName: recipientName.trim(),
+      recipientEmail: cleanEmail,
+      relationship,
+      role,
+      expiresInDays,
+    });
+    if (!res.ok || !res.data) {
+      const msg = res.error?.message || "Could not create invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg, code: res.error?.code };
+    }
+    const created: FamilyInvitation = {
+      id: typeof res.data.id === "string" ? res.data.id : uid("inv"),
+      familyId: fam.id,
+      token:
+        typeof res.data.inviteToken === "string" ? res.data.inviteToken : String(res.data.id ?? ""),
+      recipientName:
+        typeof res.data.recipient_name === "string"
+          ? res.data.recipient_name
+          : recipientName.trim(),
+      recipientEmail:
+        typeof res.data.recipient_email === "string" ? res.data.recipient_email : cleanEmail,
+      relationship,
+      role,
+      status: "pending",
+      emailSent: typeof res.data.emailSent === "boolean" ? res.data.emailSent : false,
+      emailDeliveryStatus:
+        typeof res.data.emailDeliveryStatus === "string"
+          ? res.data.emailDeliveryStatus
+          : "email_provider_not_configured",
+      createdAt:
+        typeof res.data.created_at === "string" ? res.data.created_at : nowIso(),
+      expiresAt:
+        typeof res.data.expires_at === "string"
+          ? res.data.expires_at
+          : new Date(Date.now() + expiresInDays * 86_400_000).toISOString(),
+    };
+    set({
+      remoteSyncError: null,
+      invitations: [created, ...get().invitations.filter((i) => i.id !== created.id)],
+    });
+    return { ok: true, invitation: created };
   },
 
   revokeInvitation: (invitationId) => {
@@ -880,12 +986,118 @@ export const usePortalStore = create<PortalStoreState>((set, get) => ({
   },
 
   resendInvitation: (invitationId) => {
+    const famId = get().family?.id;
     const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
     commit(set, get, {
       invitations: get().invitations.map((inv) =>
-        inv.id === invitationId ? { ...inv, status: "pending" as const, expiresAt } : inv,
+        inv.id === invitationId
+          ? {
+              ...inv,
+              status: "pending" as const,
+              expiresAt,
+              emailSent: false,
+              emailDeliveryStatus: "email_provider_not_configured",
+            }
+          : inv,
       ),
     });
+    if (get().remoteSyncActive && famId) {
+      void remoteResendInvitation(famId, invitationId).then((res) => {
+        handleRemoteResult(set, res, () => {
+          const newToken =
+            typeof res.data?.inviteToken === "string" ? res.data.inviteToken : undefined;
+          const newExp =
+            typeof res.data?.expires_at === "string" ? res.data.expires_at : expiresAt;
+          set({
+            invitations: get().invitations.map((inv) =>
+              inv.id === invitationId
+                ? {
+                    ...inv,
+                    status: "pending" as const,
+                    expiresAt: newExp,
+                    token: newToken ?? inv.token,
+                    emailSent:
+                      typeof res.data?.emailSent === "boolean" ? res.data.emailSent : false,
+                    emailDeliveryStatus:
+                      typeof res.data?.emailDeliveryStatus === "string"
+                        ? res.data.emailDeliveryStatus
+                        : "email_provider_not_configured",
+                  }
+                : inv,
+            ),
+          });
+        });
+      });
+    }
+  },
+
+  resendInvitationRemote: async (invitationId) => {
+    const state = get();
+    const famId = state.family?.id;
+    if (!state.remoteSyncActive || state.mode === "demo" || !famId) {
+      state.resendInvitation(invitationId);
+      const inv = get().invitations.find((i) => i.id === invitationId);
+      return { ok: true, invitation: inv };
+    }
+    const res = await remoteResendInvitation(famId, invitationId);
+    if (!res.ok || !res.data) {
+      const msg = res.error?.message || "Could not refresh invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    let updatedInv: FamilyInvitation | undefined;
+    set({
+      remoteSyncError: null,
+      invitations: get().invitations.map((inv) => {
+        if (inv.id !== invitationId) return inv;
+        updatedInv = {
+          ...inv,
+          status: "pending",
+          expiresAt:
+            typeof res.data?.expires_at === "string" ? res.data.expires_at : inv.expiresAt,
+          token: typeof res.data?.inviteToken === "string" ? res.data.inviteToken : inv.token,
+          emailSent: typeof res.data?.emailSent === "boolean" ? res.data.emailSent : false,
+          emailDeliveryStatus:
+            typeof res.data?.emailDeliveryStatus === "string"
+              ? res.data.emailDeliveryStatus
+              : "email_provider_not_configured",
+        };
+        return updatedInv;
+      }),
+    });
+    return { ok: true, invitation: updatedInv };
+  },
+
+  acceptReceivedInvitation: async (invitationId) => {
+    const res = await remoteAcceptMyInvitation(invitationId);
+    if (!res.ok) {
+      const msg = res.error?.message || "Could not accept this invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    set({
+      remoteSyncError: null,
+      receivedInvitations: (get().receivedInvitations ?? []).filter(
+        (inv) => inv.id !== invitationId,
+      ),
+    });
+    return { ok: true };
+  },
+
+  declineReceivedInvitation: async (invitationId) => {
+    const res = await remoteDeclineMyInvitation(invitationId);
+    if (!res.ok) {
+      const msg = res.error?.message || "Could not decline this invitation.";
+      set({ remoteSyncError: msg });
+      return { ok: false, error: msg };
+    }
+    set({
+      remoteSyncError: null,
+      receivedInvitations: (get().receivedInvitations ?? []).filter(
+        (inv) => inv.id !== invitationId,
+      ),
+    });
+    return { ok: true };
   },
 
   respondToInvitation: (invitationId, status) => {

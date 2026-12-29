@@ -20,8 +20,12 @@ const SIZE_CLASSES: Record<NonNullable<SetuAvatarProps["size"]>, string> = {
 const STATE_RING_STYLES: Record<AssistantVisualState, string> = {
   idle: "border-[#D6A45F]/52 setu-avatar-idle",
   listening: "border-[#F4D69A]/92 setu-avatar-listening",
+  processing: "border-[#C87958]/82",
   thinking: "border-[#C87958]/82",
+  generating: "border-[#C87958]/88",
   speaking: "border-[#FFF3D1] setu-avatar-speaking",
+  paused: "border-[#F3E7D4]/38",
+  error: "border-[#C87958]/90",
   interrupted: "border-[#C87958] scale-[0.98]",
   disconnected: "border-[#F3E7D4]/25 grayscale-[35%]",
 };
@@ -56,13 +60,13 @@ export function SetuAvatar({
       <span
         aria-hidden="true"
         className={`pointer-events-none absolute -inset-2 rounded-full border border-[#D6A45F]/32 ${
-          state === "thinking" || state === "listening" || state === "speaking" ? "landing-orb-ring" : ""
+          state === "thinking" || state === "generating" || state === "processing" || state === "listening" || state === "speaking" ? "landing-orb-ring" : ""
         }`}
       />
       <span
         aria-hidden="true"
         className={`pointer-events-none absolute -inset-4 rounded-full border border-dashed border-[#F4D69A]/22 ${
-          state === "speaking" || state === "thinking" || state === "listening" ? "landing-orb-ring-delayed" : ""
+          state === "speaking" || state === "thinking" || state === "generating" || state === "listening" ? "landing-orb-ring-delayed" : ""
         }`}
       />
       {showSparks && (
@@ -98,7 +102,7 @@ export function SetuAvatar({
         style={{
           transform: `scale(${pulseScale})`,
           background:
-            state === "interrupted" || state === "thinking"
+            state === "interrupted" || state === "thinking" || state === "generating" || state === "processing" || state === "error"
               ? "radial-gradient(circle, rgb(200 121 88 / 38%) 0%, rgb(214 164 95 / 12%) 46%, transparent 74%)"
               : state === "disconnected"
                 ? "radial-gradient(circle, rgb(28 52 75 / 35%) 0%, transparent 72%)"

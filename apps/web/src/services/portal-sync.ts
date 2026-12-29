@@ -14,6 +14,7 @@ import type {
   MemoryEntry,
   NotificationItem,
   PortalSnapshot,
+  ReceivedInvitation,
   RelationshipType,
   ScamCheckRecord,
   StoryProject,
@@ -109,6 +110,37 @@ function mapInvitation(row: Row): FamilyInvitation {
     relationship: str(row.relationship_label, "Custom") as RelationshipType,
     role,
     status,
+    emailSent: typeof row.emailSent === "boolean" ? row.emailSent : false,
+    emailDeliveryStatus: optStr(row.emailDeliveryStatus) ?? "email_provider_not_configured",
+    createdAt: str(row.created_at, new Date().toISOString()),
+    expiresAt: str(row.expires_at, new Date().toISOString()),
+  };
+}
+
+export function mapReceivedInvitation(row: Row): ReceivedInvitation {
+  const sym = str(row.family_symbol, "bridge");
+  const roleRaw = str(row.role, "adult");
+  const role: FamilyRole =
+    roleRaw === "admin" ||
+    roleRaw === "guardian" ||
+    roleRaw === "caregiver" ||
+    roleRaw === "trusted" ||
+    roleRaw === "child"
+      ? roleRaw
+      : "adult";
+  return {
+    id: str(row.id),
+    familyId: str(row.family_id),
+    familyName: str(row.family_name, "Family Circle"),
+    familySymbol: (["bridge", "tree", "lamp", "lotus"].includes(sym)
+      ? sym
+      : "bridge") as FamilySpace["symbol"],
+    inviterName: str(row.inviter_name, "Family Admin"),
+    recipientName: str(row.recipient_name),
+    recipientEmail: str(row.recipient_email),
+    relationship: str(row.relationship_label, "Custom") as RelationshipType,
+    role,
+    status: "pending",
     createdAt: str(row.created_at, new Date().toISOString()),
     expiresAt: str(row.expires_at, new Date().toISOString()),
   };
@@ -427,6 +459,7 @@ export async function fetchProductionPortalSnapshot(
     notifsRes,
     contactsRes,
     privacyRes,
+    myInvitesRes,
   ] = await Promise.all([
     setuApiRequest<Row>("/api/v1/me/profile"),
     setuApiRequest<{ items?: Row[] }>("/api/v1/me/consents"),
@@ -435,6 +468,7 @@ export async function fetchProductionPortalSnapshot(
     setuApiRequest<{ items?: Row[] }>("/api/v1/notifications"),
     setuApiRequest<{ items?: Row[] }>("/api/v1/me/trusted-contacts"),
     setuApiRequest<Row>("/api/v1/me/privacy"),
+    remoteListMyInvitations(),
   ]);
 
   const families = (familiesRes.data?.items ?? []).map(mapFamily);
@@ -468,6 +502,9 @@ export async function fetchProductionPortalSnapshot(
     family: activeFamily,
     members: [],
     invitations: [],
+    receivedInvitations: myInvitesRes.ok
+      ? (myInvitesRes.data?.items ?? []).map(mapReceivedInvitation)
+      : [],
     messages: [],
     commitments: [],
     events: [],
@@ -570,6 +607,35 @@ export async function remoteCreateInvitation(
   return setuApiRequest<Row>(`/api/v1/families/${familyId}/invitations`, {
     method: "POST",
     body: payload,
+  });
+}
+
+export async function remoteResendInvitation(familyId: string, invitationId: string) {
+  return setuApiRequest<Row>(`/api/v1/families/${familyId}/invitations/${invitationId}/resend`, {
+    method: "POST",
+  });
+}
+
+export async function remoteListMyInvitations() {
+  return setuApiRequest<{ items?: Row[] }>("/api/v1/me/invitations");
+}
+
+export async function remoteAcceptMyInvitation(invitationId: string) {
+  return setuApiRequest<Row>(`/api/v1/me/invitations/${invitationId}/accept`, {
+    method: "POST",
+  });
+}
+
+export async function remoteDeclineMyInvitation(invitationId: string) {
+  return setuApiRequest<Row>(`/api/v1/me/invitations/${invitationId}/decline`, {
+    method: "POST",
+  });
+}
+
+export async function remoteAcceptInvitationByToken(token: string) {
+  return setuApiRequest<Row>("/api/v1/invitations/accept", {
+    method: "POST",
+    body: { token },
   });
 }
 

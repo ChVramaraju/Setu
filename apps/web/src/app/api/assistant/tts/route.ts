@@ -2,6 +2,35 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getServerSession } from "@/lib/auth/session";
 
+const DEFAULT_FEMALE_SPEAKER = "aparna_en_companion";
+const DEFAULT_FEMALE_SPEAKERS_BY_LOCALE: Record<string, string> = {
+  "en-IN": "aparna_en_companion",
+  "te-IN": "kavitha_te_conversation",
+  "hi-IN": "roopa_hi_companion",
+  "ta-IN": "meenakshi_ta_narration",
+  "kn-IN": "chaitra_kn_conversation",
+  "ml-IN": "anagha_ml_companion",
+  "mr-IN": "ishita_mr_conversational",
+  "gu-IN": "pooja_gu_conversational",
+  "bn-IN": "roopa_bn_conversational",
+  "pa-IN": "roopa_hi_companion",
+  "od-IN": "rashmita_or_companion",
+  "or-IN": "rashmita_or_companion",
+};
+
+function resolveFemaleSpeaker(language: string, speaker?: string): string {
+  if (speaker && speaker.trim()) return speaker.trim();
+  const cleaned = language.trim();
+  if (cleaned in DEFAULT_FEMALE_SPEAKERS_BY_LOCALE) {
+    return DEFAULT_FEMALE_SPEAKERS_BY_LOCALE[cleaned];
+  }
+  const base = cleaned.split("-")[0]?.toLowerCase() ?? "";
+  for (const [locale, candidate] of Object.entries(DEFAULT_FEMALE_SPEAKERS_BY_LOCALE)) {
+    if (locale.split("-")[0]?.toLowerCase() === base) return candidate;
+  }
+  return DEFAULT_FEMALE_SPEAKER;
+}
+
 const ttsRequestSchema = z.object({
   text: z.string().trim().min(1).max(2500),
   language: z.string().trim().min(2).max(16).default("en-IN"),
@@ -46,6 +75,7 @@ export async function POST(request: Request) {
 
   const { text, language, speaker, pace } = parsed.data;
   const model = process.env.SARVAM_TTS_MODEL?.trim() || "bulbul:v4-flash";
+  const resolvedSpeaker = resolveFemaleSpeaker(language, speaker);
 
   try {
     const upstream = await fetch("https://api.sarvam.ai/text-to-speech", {
@@ -58,7 +88,7 @@ export async function POST(request: Request) {
         text,
         language_code: language,
         model,
-        ...(speaker ? { speaker } : {}),
+        speaker: resolvedSpeaker,
         pace,
         speech_sample_rate: 24000,
         output_audio_codec: "wav",
@@ -85,6 +115,7 @@ export async function POST(request: Request) {
       configured: true,
       audioBase64,
       model,
+      speaker: resolvedSpeaker,
       mimeType: "audio/wav",
     });
   } catch (err) {

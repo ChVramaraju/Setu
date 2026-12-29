@@ -45,12 +45,40 @@ export interface SarvamChatProxyResult {
   fallback?: boolean;
   reply?: string;
   model?: string;
+  language?: string;
+  detectedLanguage?: string;
+  languageReason?: string;
   intent?: string;
   specialist?: string;
   source?: "sarvam-105b" | "local-orchestrator";
   suggestedActions?: Array<{ label: string; route: string }>;
   proposedAction?: ProposedAssistantAction;
   routing?: SupervisorRoutingInfo;
+}
+
+export interface ChatStreamCallbacks {
+  onMeta?: (meta: {
+    language: SupportedLocale;
+    detectedLanguage: SupportedLocale;
+    languageReason?: string;
+    specialist?: string;
+    intent?: string;
+    configured: boolean;
+    model?: string;
+    suggestedActions?: Array<{ label: string; route: string }>;
+    proposedAction?: ProposedAssistantAction;
+  }) => void;
+  onDelta?: (delta: string, fullText: string) => void;
+  onDone?: (done: {
+    reply: string;
+    language: SupportedLocale;
+    detectedLanguage: SupportedLocale;
+    source: "sarvam-105b" | "local-orchestrator";
+    configured: boolean;
+    model?: string;
+    ttftMs?: number;
+    latencyMs?: number;
+  }) => void;
 }
 
 export interface SarvamTtsProxyResult {
@@ -70,7 +98,7 @@ export interface SupervisorChatResponse extends AssistantMessageResponse {
 }
 
 export async function requestSarvamChat(
-  req: AssistantMessageRequest,
+  req: AssistantMessageRequest & { detectedSpeechLanguage?: string | null },
   signal?: AbortSignal,
 ): Promise<ApiResponse<SupervisorChatResponse>> {
   const res = await setuApiRequest<SarvamChatProxyResult>("/api/v1/assistant/chat", {
@@ -78,6 +106,7 @@ export async function requestSarvamChat(
     body: {
       message: req.message,
       language: req.language,
+      detectedSpeechLanguage: req.detectedSpeechLanguage ?? undefined,
       familyId: req.context.familyId,
       activeRoute: req.context.activeRoute,
       history: (req.history ?? []).slice(-12).map((h) => ({
@@ -104,7 +133,7 @@ export async function requestSarvamChat(
     data: {
       configured: Boolean(res.data.configured),
       reply: res.data.reply ?? "",
-      language: req.language,
+      language: (res.data.language ?? req.language) as SupportedLocale,
       model: res.data.model,
       source: res.data.source === "sarvam-105b" ? "sarvam-105b" : "local-orchestrator",
       specialist: res.data.specialist,
@@ -118,6 +147,153 @@ export async function requestSarvamChat(
   };
 }
 
+/**
+ * Streams token deltas live from `/api/v1/assistant/chat/stream` (SSE) so UI text
+ * renders in ~115ms and sentence 1 starts speaking before the full reply finishes.
+ */
+export async function requestSarvamChatStream(
+  req: AssistantMessageRequest & { detectedSpeechLanguage?: string | null },
+  callbacks: ChatStreamCallbacks,
+  signal?: AbortSignal,
+): Promise<{
+  ok: boolean;
+  status: number;
+  errorMessage?: string;
+  reply?: string;
+  language?: SupportedLocale;
+  detectedLanguage?: SupportedLocale;
+  source?: "sarvam-105b" | "local-orchestrator";
+  configured?: boolean;
+  ttftMs?: number;
+  latencyMs?: number;
+}> {
+  try {
+    const resp = await fetch("/api/v1/assistant/chat/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({
+        message: req.message,
+        language: req.language,
+        detectedSpeechLanguage: req.detectedSpeechLanguage ?? undefined,
+        familyId: req.context.familyId,
+        activeRoute: req.context.activeRoute,
+        history: (req.history ?? []).slice(-12).map((h) => ({
+          role: h.role,
+          content: h.text,
+        })),
+      }),
+      signal,
+    });
+
+    if (!resp.ok || !resp.body) {
+      const errBody = (await resp.json().catch(() => null)) as { message?: string } | null;
+      return {
+        ok: false,
+        status: resp.status,
+        errorMessage: errBody?.message || "Assistant stream unavailable.",
+      };
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let fullText = "";
+    let finalMeta: {
+      reply?: string;
+      language?: SupportedLocale;
+      detectedLanguage?: SupportedLocale;
+      source?: "sarvam-105b" | "local-orchestrator";
+      configured?: boolean;
+      ttftMs?: number;
+      latencyMs?: number;
+    } = {};
+
+    const dispatchBlock = (block: string) => {
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith("event:")) eventName = rawLine.slice(6).trim();
+        else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trim());
+      }
+      if (dataLines.length === 0) return;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (eventName === "meta") {
+        const lang = (parsed.language as SupportedLocale) ?? req.language;
+        const det = (parsed.detectedLanguage as SupportedLocale) ?? lang;
+        callbacks.onMeta?.({
+          language: lang,
+          detectedLanguage: det,
+          languageReason: typeof parsed.languageReason === "string" ? parsed.languageReason : undefined,
+          specialist: typeof parsed.specialist === "string" ? parsed.specialist : undefined,
+          intent: typeof parsed.intent === "string" ? parsed.intent : undefined,
+          configured: Boolean(parsed.configured),
+          model: typeof parsed.model === "string" ? parsed.model : undefined,
+          suggestedActions: Array.isArray(parsed.suggestedActions)
+            ? (parsed.suggestedActions as Array<{ label: string; route: string }>)
+            : undefined,
+          proposedAction: parsed.proposedAction as ProposedAssistantAction | undefined,
+        });
+        finalMeta = { ...finalMeta, language: lang, detectedLanguage: det, configured: Boolean(parsed.configured) };
+      } else if (eventName === "delta") {
+        const text = typeof parsed.text === "string" ? parsed.text : "";
+        if (text) {
+          fullText += text;
+          callbacks.onDelta?.(text, fullText);
+        }
+      } else if (eventName === "done") {
+        const lang = (parsed.language as SupportedLocale) ?? finalMeta.language ?? req.language;
+        const det = (parsed.detectedLanguage as SupportedLocale) ?? lang;
+        const src: "sarvam-105b" | "local-orchestrator" =
+          parsed.source === "sarvam-105b" ? "sarvam-105b" : "local-orchestrator";
+        const reply = typeof parsed.reply === "string" && parsed.reply ? parsed.reply : fullText;
+        finalMeta = {
+          reply,
+          language: lang,
+          detectedLanguage: det,
+          source: src,
+          configured: Boolean(parsed.configured),
+          ttftMs: typeof parsed.ttftMs === "number" ? parsed.ttftMs : undefined,
+          latencyMs: typeof parsed.latencyMs === "number" ? parsed.latencyMs : undefined,
+        };
+        callbacks.onDone?.({
+          reply,
+          language: lang,
+          detectedLanguage: det,
+          source: src,
+          configured: Boolean(parsed.configured),
+          model: typeof parsed.model === "string" ? parsed.model : undefined,
+          ttftMs: finalMeta.ttftMs,
+          latencyMs: finalMeta.latencyMs,
+        });
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? "";
+      for (const blk of blocks) {
+        if (blk.trim()) dispatchBlock(blk);
+      }
+    }
+    if (buffer.trim()) dispatchBlock(buffer);
+
+    return { ok: true, status: resp.status, ...finalMeta, reply: finalMeta.reply ?? fullText };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      return { ok: false, status: 0, errorMessage: "Cancelled." };
+    }
+    return { ok: false, status: 502, errorMessage: "Unable to reach assistant stream." };
+  }
+}
+
 export async function requestSarvamTts(
   text: string,
   language: SupportedLocale,
@@ -125,7 +301,7 @@ export async function requestSarvamTts(
 ): Promise<ApiResponse<SarvamTtsProxyResult>> {
   return setuApiRequest<SarvamTtsProxyResult>("/api/v1/assistant/tts", {
     method: "POST",
-    body: { text, language },
+    body: { text, language, codec: "mp3", sampleRate: 24000 },
     timeoutMs: 42_000,
     signal,
   });
@@ -134,15 +310,19 @@ export async function requestSarvamTts(
 export async function requestSarvamStt(
   audioBlob: Blob,
   options?: {
-    language?: SupportedLocale;
+    language?: SupportedLocale | "auto";
     mode?: "transcribe" | "translate" | "verbatim" | "translit" | "codemix";
     keyterms?: string[];
     signal?: AbortSignal;
   },
-): Promise<ApiResponse<TranscriptionResponse>> {
+): Promise<ApiResponse<TranscriptionResponse & { latencyMs?: number }>> {
   const form = new FormData();
-  form.append("file", audioBlob, "turn.webm");
-  if (options?.language) form.append("language", options.language);
+  const ext = audioBlob.type.includes("wav") ? "wav" : audioBlob.type.includes("ogg") ? "ogg" : "webm";
+  form.append("file", audioBlob, `turn.${ext}`);
+  // Omit `language` when unset or "auto" so Saaras v4 performs native auto-detection.
+  if (options?.language && options.language !== "auto") {
+    form.append("language", options.language);
+  }
   form.append("mode", options?.mode ?? "transcribe");
   if (options?.keyterms?.length) form.append("keyterms", options.keyterms.slice(0, 50).join(","));
 
@@ -175,8 +355,11 @@ export async function requestSarvamStt(
         transcript: typeof data.transcript === "string" ? data.transcript : "",
         detectedLanguage: (typeof data.detectedLanguage === "string"
           ? data.detectedLanguage
-          : options?.language ?? "en-IN") as SupportedLocale,
+          : options?.language && options.language !== "auto"
+            ? options.language
+            : "en-IN") as SupportedLocale,
         provider: "saaras:v4",
+        latencyMs: typeof data.latencyMs === "number" ? data.latencyMs : undefined,
       },
       error: null,
       adapter: "remote",
