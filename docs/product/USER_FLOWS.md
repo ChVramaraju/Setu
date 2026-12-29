@@ -5,7 +5,6 @@ All diagrams below reflect the **actual code paths** implemented across `apps/we
 ## 1. New User Signup, Email Login & Session Restoration
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'actorBkg': '#10243A', 'actorBorder': '#D6A45F', 'actorTextColor': '#F3E7D4', 'signalColor': '#F4D69A', 'signalTextColor': '#F3E7D4'}}}%%
 sequenceDiagram
     actor User
     participant Web as Next.js (/login, /signup)
@@ -32,7 +31,6 @@ See the sequence diagram in the [Root README](../../README.md#1-google-oauth-pkc
 ## 3. Joining a Family via Recipient-Scoped Invitation (Migration `000010`)
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522'}}}%%
 flowchart LR
     A["Family Admin<br/>(/app/family)"] -->|"POST /families/{id}/invitations"| API["FastAPI"]
     API -->|"Insert hashed token +<br/>recipient email"| DB[("family_invitations<br/>(RLS enforced)")]
@@ -46,7 +44,6 @@ flowchart LR
 ## 4. Document Upload, Extraction, Signed Download & Q&A
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'actorBkg': '#10243A', 'actorBorder': '#D6A45F', 'actorTextColor': '#F3E7D4', 'signalColor': '#F4D69A', 'signalTextColor': '#F3E7D4'}}}%%
 sequenceDiagram
     actor User
     participant UI as DocumentsWorkspace
@@ -77,7 +74,6 @@ sequenceDiagram
 ## 5. Scam Shield Analysis & Trusted-Contact Sharing
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522'}}}%%
 flowchart LR
     U["User pastes suspicious<br/>SMS / link"] -->|"POST /safety/analyze"| R["redact_sensitive_payload()<br/>Masks OTP/PIN/CVV/4+ digits"]
     R --> H["URL & keyword heuristics<br/>(HTTP, shorteners, IP, TLD)"]
@@ -90,7 +86,6 @@ flowchart LR
 ## 6. Creating & Delivering an In-App Reminder
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522'}}}%%
 flowchart LR
     U["Care Workspace<br/>(/app/care)"] -->|"POST /families/{id}/reminders"| API["FastAPI care.py"]
     API --> DB[("reminders table")]

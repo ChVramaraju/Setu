@@ -5,7 +5,6 @@ Setu presents **one coherent companion**. Internally, `SetuSupervisor` (`apps/ap
 ## `SetuSupervisor` Flow
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#10243A', 'primaryTextColor': '#F3E7D4', 'primaryBorderColor': '#D6A45F', 'lineColor': '#D6A45F', 'secondaryColor': '#1C344B', 'tertiaryColor': '#081522'}}}%%
 flowchart LR
     In["User Turn<br/>(text or Saaras STT)"] --> Lang["Script & Locale Detection<br/>(resolve_turn_language)"]
     Lang --> Redact["Safety Redaction<br/>(redact_sensitive_payload)"]
