@@ -5,12 +5,12 @@
 BEGIN;
 
 -- Create synthetic auth users (Family A: admin, child, revoked; Family B: admin)
-INSERT INTO auth.users (id, email, aud, role, raw_user_meta_data)
+INSERT INTO auth.users (id, email, aud, role, raw_user_meta_data, email_confirmed_at)
 VALUES
-  ('11111111-1111-4111-8111-111111111111', 'alice.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Alice Admin"}'),
-  ('22222222-2222-4222-8222-222222222222', 'chotu.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Chotu Child"}'),
-  ('33333333-3333-4333-8333-333333333333', 'ravi.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Revoked Member"}'),
-  ('44444444-4444-4444-8444-444444444444', 'bob.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Bob OtherFamily"}');
+  ('11111111-1111-4111-8111-111111111111', 'alice.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Alice Admin"}', now()),
+  ('22222222-2222-4222-8222-222222222222', 'chotu.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Chotu Child"}', now()),
+  ('33333333-3333-4333-8333-333333333333', 'ravi.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Revoked Member"}', now()),
+  ('44444444-4444-4444-8444-444444444444', 'bob.setu.test@example.invalid', 'authenticated', 'authenticated', '{"full_name":"Bob OtherFamily"}', now());
 
 -- 1. Verify handle_new_user created profiles, preferences, and 3 locked-off consents per user
 DO $$
@@ -225,7 +225,7 @@ BEGIN
       v_fam_a, '11111111-1111-4111-8111-111111111111', 'Bob Guest', 'bob.setu.test@example.invalid',
       'Uncle', 'adult', repeat('c', 64), now() + interval '7 days'
     );
-    PERFORM set_config('request.jwt.claims', '{"sub":"44444444-4444-4444-8444-444444444444","role":"authenticated"}', true);
+    PERFORM set_config('request.jwt.claims', '{"sub":"44444444-4444-4444-8444-444444444444","email":"bob.setu.test@example.invalid","email_verified":true,"role":"authenticated"}', true);
     PERFORM public.accept_family_invitation(repeat('c', 64));
     SELECT count(*) INTO v_count FROM public.families WHERE id = v_fam_a;
     IF v_count <> 1 THEN RAISE EXCEPTION 'FAIL: accept_family_invitation did not add Bob to Family A'; END IF;
